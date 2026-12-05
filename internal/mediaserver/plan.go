@@ -223,7 +223,10 @@ func Plan(opts Options, downloadDir, seriesName string, items []Item, exts map[s
 
 			ep.BaseName = episodeFileBase(opts.EpisodeFileFormat, it.Title, ep)
 			if usedBases[key][ep.BaseName] {
-				ep.BaseName = SanitizeName(ep.BaseName+" ["+it.VideoID+"]", maxNameRunes)
+				// Append the video-ID tag after byte truncation so the tag
+				// always survives (it is the collision disambiguator).
+				tag := " [" + it.VideoID + "]"
+				ep.BaseName = truncateBytes(SanitizeName(ep.BaseName, maxNameRunes), maxNameBytes-len(tag)) + tag
 			}
 			usedBases[key][ep.BaseName] = true
 
@@ -247,7 +250,7 @@ func Plan(opts Options, downloadDir, seriesName string, items []Item, exts map[s
 func LocalizeEpisode(ep Episode, ext, suffix string) Episode {
 	if suffix != "" {
 		budget := maxNameRunes - utf8Len(suffix)
-		ep.BaseName = SanitizeName(ep.BaseName, budget) + suffix
+		ep.BaseName = truncateBytes(SanitizeName(ep.BaseName, budget), maxNameBytes-len(suffix)) + suffix
 	}
 	ext = strings.TrimPrefix(ext, ".")
 	if ext == "" {
