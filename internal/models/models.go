@@ -19,25 +19,65 @@ const (
 )
 
 type Source struct {
-	ID                 string       `json:"id"`
-	Kind               SourceKind   `json:"kind"`
-	URL                string       `json:"url"`
-	InputURL           string       `json:"inputUrl,omitempty"`
-	Title              string       `json:"title"`
-	Locator            string       `json:"locator,omitempty"`
-	Host               string       `json:"host,omitempty"`
-	PathKind           string       `json:"pathKind,omitempty"`
-	PathLabel          string       `json:"pathLabel,omitempty"`
-	IntakeStage        string       `json:"intakeStage,omitempty"`
-	NextAction         string       `json:"nextAction,omitempty"`
-	ValidationSummary  string       `json:"validationSummary,omitempty"`
-	PrototypeReadiness string       `json:"prototypeReadiness,omitempty"`
-	RetentionDays      int          `json:"retentionDays,omitempty"` // 0 = keep forever
-	PosterPath         string       `json:"posterPath,omitempty"`    // local file path to poster image
-	PosterURL          string       `json:"posterUrl,omitempty"`     // original remote URL
-	Status             SourceStatus `json:"status"`
-	CreatedAt          time.Time    `json:"createdAt"`
-	UpdatedAt          time.Time    `json:"updatedAt"`
+	ID                 string          `json:"id"`
+	Kind               SourceKind      `json:"kind"`
+	URL                string          `json:"url"`
+	InputURL           string          `json:"inputUrl,omitempty"`
+	Title              string          `json:"title"`
+	Locator            string          `json:"locator,omitempty"`
+	Host               string          `json:"host,omitempty"`
+	PathKind           string          `json:"pathKind,omitempty"`
+	PathLabel          string          `json:"pathLabel,omitempty"`
+	IntakeStage        string          `json:"intakeStage,omitempty"`
+	NextAction         string          `json:"nextAction,omitempty"`
+	ValidationSummary  string          `json:"validationSummary,omitempty"`
+	PrototypeReadiness string          `json:"prototypeReadiness,omitempty"`
+	RetentionDays      int             `json:"retentionDays,omitempty"` // 0 = keep forever
+	PosterPath         string          `json:"posterPath,omitempty"`    // local file path to poster image
+	PosterURL          string          `json:"posterUrl,omitempty"`     // original remote URL
+	Series             *SeriesOverride `json:"series,omitempty"`        // per-source series override; nil = inherit global
+	SeriesTitle        string          `json:"seriesTitle,omitempty"`   // frozen series display name (set on first layout)
+	Status             SourceStatus    `json:"status"`
+	CreatedAt          time.Time       `json:"createdAt"`
+	UpdatedAt          time.Time       `json:"updatedAt"`
+}
+
+// SeriesSettings holds the global series-organization defaults (Config.Series).
+// All fields are omitempty so old state.json files load unchanged; zero values
+// are defensively defaulted in store.GetConfig.
+type SeriesSettings struct {
+	Enabled            bool   `json:"enabled"`
+	SeasonGranularity  string `json:"seasonGranularity,omitempty"` // year|month|week|single
+	EpisodeNumbering   string `json:"episodeNumbering,omitempty"`  // date|ascending|descending
+	RootFolder         string `json:"rootFolder,omitempty"`        // relative to download dir, default "Series"
+	WriteNFO           bool   `json:"writeNfo,omitempty"`
+	WriteThumbnails    bool   `json:"writeThumbnails,omitempty"`
+	EpisodeFileFormat  string `json:"episodeFileFormat,omitempty"`  // default models.DefaultEpisodeFileFormat
+	RenumberOnDownload bool   `json:"renumberOnDownload,omitempty"` // descending only; default false
+}
+
+// SeriesOverride is a per-source override of the global series settings.
+// nil fields inherit the global value.
+type SeriesOverride struct {
+	Enabled           *bool   `json:"enabled,omitempty"`
+	SeasonGranularity *string `json:"seasonGranularity,omitempty"`
+	EpisodeNumbering  *string `json:"episodeNumbering,omitempty"`
+}
+
+// DefaultEpisodeFileFormat is the episode file naming template. Tokens:
+// {{title}} {{season}} {{episode}} {{date}} {{id}}.
+const DefaultEpisodeFileFormat = "{{date}} - {{title}} S{{season}}E{{episode}}"
+
+// MediaLayout carries the series layout fields written back to a MediaItem
+// after a download or reorganize finalizes its files on disk.
+type MediaLayout struct {
+	FilePath      string
+	ThumbnailPath string
+	NFOPath       string
+	SeasonKey     string // "2026" / "202612" / "202649" / "1" / "Specials"
+	SeasonNumber  int    // 2026 / 202612 / 202649 / 1 / 0 (Specials)
+	EpisodeNumber int
+	EpisodeTitle  string
 }
 
 type TaskStatus string
@@ -57,6 +97,8 @@ type Task struct {
 	Status       TaskStatus `json:"status"`
 	AutoDownload bool       `json:"autoDownload,omitempty"` // if true, worker auto-downloads after index
 	DateAfter    string     `json:"dateAfter,omitempty"`    // yt-dlp --dateafter value, e.g. "now-30days"
+	DryRun       bool       `json:"dryRun,omitempty"`       // reorganize tasks: preview only, no disk changes
+	Result       string     `json:"result,omitempty"`       // compact JSON summary set on completion
 	ErrorCode    string     `json:"errorCode,omitempty"`
 	ErrorMessage string     `json:"errorMessage,omitempty"`
 	CreatedAt    time.Time  `json:"createdAt"`
@@ -87,6 +129,14 @@ type MediaItem struct {
 	Status        MediaItemStatus `json:"status"`
 	FilePath      string          `json:"filePath,omitempty"`
 	FileSize      int64           `json:"fileSize,omitempty"` // bytes
+	SeriesRoot    string          `json:"seriesRoot,omitempty"`
+	SeasonKey     string          `json:"seasonKey,omitempty"`    // "2026"/"202612"/"202649"/"1"/"Specials"
+	SeasonNumber  int             `json:"seasonNumber,omitempty"` // 0 = Specials
+	EpisodeNumber int             `json:"episodeNumber,omitempty"`
+	EpisodeTitle  string          `json:"episodeTitle,omitempty"`
+	Description   string          `json:"description,omitempty"`   // → NFO <plot>
+	ThumbnailPath string          `json:"thumbnailPath,omitempty"` // <name>-thumb.jpg
+	NFOPath       string          `json:"nfoPath,omitempty"`       // <name>.nfo
 	ErrorMsg      string          `json:"errorMessage,omitempty"`
 	CreatedAt     time.Time       `json:"createdAt"`
 	UpdatedAt     time.Time       `json:"updatedAt"`
@@ -107,15 +157,16 @@ type Schedule struct {
 
 // Config stores user-configurable settings with sensible defaults.
 type Config struct {
-	FolderFormat           string `json:"folderFormat,omitempty"`           // folder naming preset key
-	FileFormat             string `json:"fileFormat,omitempty"`             // file naming preset key
-	PlaylistFolderOverride bool   `json:"playlistFolderOverride,omitempty"` // use playlist name as folder for playlist sources
-	PlaylistFileOverride   bool   `json:"playlistFileOverride,omitempty"`   // use playlist index+title for playlist sources
-	FilenameTemplate       string `json:"filenameTemplate,omitempty"`       // resolved yt-dlp output template
-	PlaylistTemplate       string `json:"playlistTemplate,omitempty"`       // resolved template for playlist sources
-	VideoFormat            string `json:"videoFormat,omitempty"`            // yt-dlp -f value
-	MaxConcurrent          int    `json:"maxConcurrent,omitempty"`          // max parallel downloads
-	DefaultRetentionDays   int    `json:"defaultRetentionDays,omitempty"`   // global default, 0 = keep forever
+	FolderFormat           string          `json:"folderFormat,omitempty"`           // folder naming preset key
+	FileFormat             string          `json:"fileFormat,omitempty"`             // file naming preset key
+	PlaylistFolderOverride bool            `json:"playlistFolderOverride,omitempty"` // use playlist name as folder for playlist sources
+	PlaylistFileOverride   bool            `json:"playlistFileOverride,omitempty"`   // use playlist index+title for playlist sources
+	FilenameTemplate       string          `json:"filenameTemplate,omitempty"`       // resolved yt-dlp output template
+	PlaylistTemplate       string          `json:"playlistTemplate,omitempty"`       // resolved template for playlist sources
+	VideoFormat            string          `json:"videoFormat,omitempty"`            // yt-dlp -f value
+	MaxConcurrent          int             `json:"maxConcurrent,omitempty"`          // max parallel downloads
+	DefaultRetentionDays   int             `json:"defaultRetentionDays,omitempty"`   // global default, 0 = keep forever
+	Series                 *SeriesSettings `json:"series,omitempty"`                 // global series defaults; nil = disabled
 }
 
 type State struct {

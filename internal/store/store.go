@@ -1108,7 +1108,7 @@ func (s *Store) GetConfig() models.Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.state.Config == nil {
-		return models.Config{
+		c := models.Config{
 			FolderFormat:           "channel",
 			FileFormat:             "date_title",
 			PlaylistFolderOverride: true,
@@ -1118,6 +1118,8 @@ func (s *Store) GetConfig() models.Config {
 			VideoFormat:            DefaultVideoFormat,
 			MaxConcurrent:          1,
 		}
+		c.Series = defaultSeriesSettings()
+		return c
 	}
 	c := *s.state.Config
 	if c.FolderFormat == "" {
@@ -1137,7 +1139,44 @@ func (s *Store) GetConfig() models.Config {
 	if c.MaxConcurrent > MaxConcurrentLimit {
 		c.MaxConcurrent = MaxConcurrentLimit
 	}
+	c.Series = applySeriesDefaults(c.Series)
 	return c
+}
+
+// defaultSeriesSettings returns the series defaults for a fresh config:
+// disabled, but every field pre-filled so enabling needs a single toggle.
+func defaultSeriesSettings() *models.SeriesSettings {
+	return &models.SeriesSettings{
+		Enabled:           false,
+		SeasonGranularity: "year",
+		EpisodeNumbering:  "date",
+		RootFolder:        "Series",
+		WriteNFO:          true,
+		WriteThumbnails:   true,
+		EpisodeFileFormat: models.DefaultEpisodeFileFormat,
+	}
+}
+
+// applySeriesDefaults defensively fills empty fields of a saved series
+// config. Saved booleans are preserved as-is (explicit user choices).
+func applySeriesDefaults(s *models.SeriesSettings) *models.SeriesSettings {
+	if s == nil {
+		s = &models.SeriesSettings{}
+	}
+	cp := *s
+	if cp.SeasonGranularity == "" {
+		cp.SeasonGranularity = "year"
+	}
+	if cp.EpisodeNumbering == "" {
+		cp.EpisodeNumbering = "date"
+	}
+	if cp.RootFolder == "" {
+		cp.RootFolder = "Series"
+	}
+	if cp.EpisodeFileFormat == "" {
+		cp.EpisodeFileFormat = models.DefaultEpisodeFileFormat
+	}
+	return &cp
 }
 
 func (s *Store) UpdateConfig(cfg models.Config) error {
