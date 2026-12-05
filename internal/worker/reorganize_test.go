@@ -570,6 +570,29 @@ func TestRemoveStaleFileWithSymlinkedParent(t *testing.T) {
 	}
 }
 
+// TestWithinDownloadDirWhenRootIsSymlink: the download directory is often a
+// mounted volume reached through a symlink. The check must still recognise
+// a file inside it as inside.
+func TestWithinDownloadDirWhenRootIsSymlink(t *testing.T) {
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "dl")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	inside := filepath.Join(link, "Season 2026", "ep.nfo")
+	writeFileW(t, inside, "x")
+	outside := filepath.Join(t.TempDir(), "other.nfo")
+	writeFileW(t, outside, "x")
+
+	w := New(nil, link)
+	if !w.withinDownloadDir(inside) {
+		t.Error("a file inside the download dir was treated as outside it")
+	}
+	if w.withinDownloadDir(outside) {
+		t.Error("a file outside the download dir was treated as inside it")
+	}
+}
+
 // TestRemoveStaleFileKeepsFilesInsideDownloadDir: the ordinary case still
 // removes the stale sidecar.
 func TestRemoveStaleFileKeepsFilesInsideDownloadDir(t *testing.T) {
