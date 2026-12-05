@@ -1,5 +1,5 @@
 # ── Build stage ────────────────────────────────────────────────────────────────
-FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -15,7 +15,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -o /app/ytvault-api ./apps/api
 
 # ── Runtime stage ──────────────────────────────────────────────────────────────
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # ffmpeg: needed by yt-dlp to merge bestvideo+bestaudio streams
 RUN apt-get update && \
