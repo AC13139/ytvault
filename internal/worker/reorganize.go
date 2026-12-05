@@ -388,10 +388,19 @@ func (w *Worker) relocateNFO(before models.MediaItem, target mediaserver.Episode
 	if before.NFOPath == "" || samePath(before.NFOPath, target.NFOPath) {
 		return
 	}
-	if !w.withinDownloadDir(before.NFOPath) {
+	removable, ok := w.staleSidecarPath(before.NFOPath, ".nfo")
+	if !ok {
 		return
 	}
-	if _, err := os.Stat(before.NFOPath); err != nil {
+	// The file at the old path may no longer be this episode's: when a season
+	// is renumbered, one episode's old name is another's new name, and the
+	// other episode's NFO is already there. Removing it would take away the
+	// NFO of an episode that has it (Issue #21).
+	meta, err := mediaserver.ReadEpisodeMeta(removable)
+	if err != nil {
+		return
+	}
+	if !w.sidecarBelongsTo(meta, before) {
 		return
 	}
 	if _, err := os.Stat(target.NFOPath); err == nil {
@@ -399,21 +408,26 @@ func (w *Worker) relocateNFO(before models.MediaItem, target mediaserver.Episode
 		w.removeStaleFile(before.NFOPath, target.NFOPath, ".nfo")
 		return
 	}
-	season, episode, ok, err := mediaserver.ReadEpisodeNumbers(before.NFOPath)
-	if err != nil || !ok {
-		log.Printf("worker: could not read the episode number of %s: %v", before.NFOPath, err)
-		w.removeStaleFile(before.NFOPath, target.NFOPath, ".nfo")
-		return
-	}
-	if season != target.SeasonNumber || episode != target.EpisodeNumber {
+	if !meta.HasNumbers || meta.Season != target.SeasonNumber || meta.Episode != target.EpisodeNumber {
 		// The number changed: keeping the file would make two episodes claim
 		// the same (season, episode).
 		w.removeStaleFile(before.NFOPath, target.NFOPath, ".nfo")
 		return
 	}
-	if err := mediaserver.MoveFileNoReplace(before.NFOPath, target.NFOPath); err != nil {
+	if err := mediaserver.MoveFileNoReplace(removable, target.NFOPath); err != nil {
 		log.Printf("worker: could not move %s: %v", before.NFOPath, err)
 	}
+}
+
+// sidecarBelongsTo reports whether an NFO still belongs to the given item. An
+// NFO ytvault wrote names the video it describes; an NFO a media server
+// rewrote may not, and is then only ours when it still names the episode
+// number the item had.
+func (w *Worker) sidecarBelongsTo(meta mediaserver.EpisodeInfo, item models.MediaItem) bool {
+	if meta.UniqueID != "" {
+		return meta.UniqueID == item.VideoID
+	}
+	return meta.HasNumbers && meta.Season == item.SeasonNumber && meta.Episode == item.EpisodeNumber
 }
 
 // relocateThumbnail moves or removes the thumbnail recorded for an item
@@ -441,20 +455,48 @@ func (w *Worker) relocateThumbnail(before models.MediaItem, target mediaserver.E
 // moved, once the item lives elsewhere. A recorded path is removed only when
 // it has the sidecar's suffix and really lies inside the download directory,
 // so a video, or a file ytvault never wrote, is never touched (Issue #21).
-//
-// The check resolves symbolic links: a season directory that is a link to
-// somewhere else would otherwise let the check pass while the deletion lands
-// outside the download directory.
 func (w *Worker) removeStaleFile(old, current, suffix string) {
 	if old == "" || !strings.HasSuffix(old, suffix) || samePath(old, current) {
 		return
 	}
-	if !w.withinDownloadDir(old) {
+	removable, ok := w.staleSidecarPath(old, suffix)
+	if !ok {
 		return
 	}
-	if err := os.Remove(old); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := os.Remove(removable); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("worker: could not remove stale sidecar %s: %v", old, err)
 	}
+}
+
+// staleSidecarPath returns the path a sidecar may be removed at, and whether
+// it may be removed at all.
+//
+// The directory of the sidecar is resolved first and the file is then named
+// inside that resolved directory. Deleting the resolved path means a
+// directory swapped for a symbolic link after the check cannot send the
+// deletion outside the download directory.
+func (w *Worker) staleSidecarPath(path, suffix string) (string, bool) {
+	if !strings.HasSuffix(path, suffix) {
+		return "", false
+	}
+	base := filepath.Base(path)
+	if base == "." || base == string(filepath.Separator) || base == ".." {
+		return "", false
+	}
+	root, err := filepath.EvalSymlinks(w.downloadDir)
+	if err != nil {
+		return "", false
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		// The directory is gone or unreadable: there is nothing to delete.
+		return "", false
+	}
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return filepath.Join(dir, base), true
 }
 
 // withinDownloadDir reports whether path really lies inside the download

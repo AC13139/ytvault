@@ -548,6 +548,67 @@ func hasPrefix(s, p string) bool {
 	return len(s) >= len(p) && s[:len(p)] == p
 }
 
+// TestRelocateNFOLeavesAnotherEpisodesNFO: when one episode's old NFO path
+// is another episode's new NFO path — which happens when a season is
+// renumbered — the file at that path belongs to the other episode and must
+// not be moved or removed (Issue #21).
+func TestRelocateNFOLeavesAnotherEpisodesNFO(t *testing.T) {
+	downloadDir := t.TempDir()
+	season := filepath.Join(downloadDir, "Series", "My Show", "Season 2026")
+	writeFileW(t, filepath.Join(season, "S2026E1.nfo"),
+		"<episodedetails><title>Other</title><season>2026</season><episode>1</episode><uniqueid>otherid</uniqueid></episodedetails>")
+
+	w := New(nil, downloadDir)
+	// This item's old NFO path is the file above; its own video ID differs.
+	before := models.MediaItem{
+		ID: "media_1", VideoID: "myid", NFOPath: filepath.Join(season, "S2026E1.nfo"),
+		SeasonNumber: 2026, EpisodeNumber: 1,
+	}
+	target := mediaserver.Episode{
+		SeasonNumber: 2026, EpisodeNumber: 3,
+		NFOPath: filepath.Join(season, "S2026E3.nfo"),
+	}
+	w.relocateNFO(before, target, testSeriesOpts())
+
+	data, err := os.ReadFile(filepath.Join(season, "S2026E1.nfo"))
+	if err != nil {
+		t.Fatalf("the other episode's nfo was removed: %v", err)
+	}
+	if !strings.Contains(string(data), "otherid") {
+		t.Errorf("the other episode's nfo was changed: %q", data)
+	}
+	if _, err := os.Stat(filepath.Join(season, "S2026E3.nfo")); err == nil {
+		t.Error("the other episode's nfo was moved to this episode's name")
+	}
+}
+
+// TestRelocateNFOMovesItsOwnNFO: the ordinary case — the file at the old
+// path is this item's own NFO and still names its number — moves along.
+func TestRelocateNFOMovesItsOwnNFO(t *testing.T) {
+	downloadDir := t.TempDir()
+	season := filepath.Join(downloadDir, "Series", "My Show", "Season 2026")
+	writeFileW(t, filepath.Join(season, "old.nfo"),
+		"<episodedetails><title>Mine</title><season>2026</season><episode>1</episode><uniqueid>myid</uniqueid></episodedetails>")
+
+	w := New(nil, downloadDir)
+	before := models.MediaItem{
+		ID: "media_1", VideoID: "myid", NFOPath: filepath.Join(season, "old.nfo"),
+		SeasonNumber: 2026, EpisodeNumber: 1,
+	}
+	target := mediaserver.Episode{
+		SeasonNumber: 2026, EpisodeNumber: 1,
+		NFOPath: filepath.Join(season, "new.nfo"),
+	}
+	w.relocateNFO(before, target, testSeriesOpts())
+
+	if _, err := os.Stat(filepath.Join(season, "new.nfo")); err != nil {
+		t.Errorf("the nfo was not moved along: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(season, "old.nfo")); err == nil {
+		t.Error("the nfo was left at the old name")
+	}
+}
+
 // TestRemoveStaleFileWithSymlinkedParent: a season directory that is a
 // symbolic link to somewhere else must not let the deletion reach outside
 // the download directory. The path check has to resolve links, not just
