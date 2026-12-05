@@ -102,6 +102,7 @@ type probeResult struct {
 	Uploader      string           `json:"uploader"`
 	WebpageURL    string           `json:"webpage_url"`
 	URL           string           `json:"url"`
+	Description   string           `json:"description"`
 	Duration      *float64         `json:"duration"`    // null or number
 	RawUploadDate string           `json:"upload_date"` // YYYYMMDD or empty
 	Thumbnail     string           `json:"thumbnail"`   // best thumbnail URL
