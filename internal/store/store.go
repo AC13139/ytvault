@@ -627,6 +627,7 @@ func (s *Store) UpdateMediaItemStatus(id string, status models.MediaItemStatus, 
 		if item.ID != id {
 			continue
 		}
+		before := *item
 		item.Status = status
 		item.FilePath = filePath
 		item.ErrorMsg = errorMsg
@@ -634,7 +635,13 @@ func (s *Store) UpdateMediaItemStatus(id string, status models.MediaItemStatus, 
 			item.FileSize = fileSize
 		}
 		item.UpdatedAt = time.Now().UTC()
-		return s.saveLocked()
+		if err := s.saveLocked(); err != nil {
+			// The save failed: keep the old row in memory, so the next
+			// successful save does not persist a state the disk never got.
+			*item = before
+			return err
+		}
+		return nil
 	}
 	return fmt.Errorf("media item %s not found", id)
 }

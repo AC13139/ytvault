@@ -19,6 +19,7 @@ func (s *Store) UpdateMediaItemLayout(id string, l models.MediaLayout) error {
 		if item.ID != id {
 			continue
 		}
+		before := *item
 		item.FilePath = l.FilePath
 		item.ThumbnailPath = l.ThumbnailPath
 		item.NFOPath = l.NFOPath
@@ -27,7 +28,14 @@ func (s *Store) UpdateMediaItemLayout(id string, l models.MediaLayout) error {
 		item.EpisodeNumber = l.EpisodeNumber
 		item.EpisodeTitle = l.EpisodeTitle
 		item.UpdatedAt = time.Now().UTC()
-		return s.saveLocked()
+		if err := s.saveLocked(); err != nil {
+			// The save failed: the in-memory row must not keep the new
+			// layout, or the next successful save would persist a path that
+			// is not on disk (Issue #21).
+			*item = before
+			return err
+		}
+		return nil
 	}
 	return fmt.Errorf("media item %s not found", id)
 }
