@@ -31,7 +31,15 @@ type Worker struct {
 
 // New creates a Worker. downloadDir is where video files are saved.
 func New(s *store.Store, downloadDir string) *Worker {
-	return &Worker{store: s, downloadDir: downloadDir, cancels: make(map[string]context.CancelFunc)}
+	// srcLocks must exist before the first lockSource call: writing into a
+	// nil map panics, and that took the process down on the first series
+	// download (Issue #21).
+	return &Worker{
+		store:       s,
+		downloadDir: downloadDir,
+		cancels:     make(map[string]context.CancelFunc),
+		srcLocks:    make(map[string]*sync.Mutex),
+	}
 }
 
 // lockSource serializes series-layout work per source so concurrent
