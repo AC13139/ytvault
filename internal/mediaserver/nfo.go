@@ -47,6 +47,7 @@ type episodeNumbers struct {
 	XMLName xml.Name `xml:"episodedetails"`
 	Season  *int     `xml:"season"`
 	Episode *int     `xml:"episode"`
+	ID      string   `xml:"uniqueid"`
 }
 
 // ReadEpisodeNumbers returns the season and episode numbers an episode NFO
@@ -55,23 +56,49 @@ type episodeNumbers struct {
 // it rewrites the NFO of an entry that has no episode number (Issue #21).
 // err is non-nil only when the file itself cannot be read.
 func ReadEpisodeNumbers(path string) (season, episode int, ok bool, err error) {
-	data, err := os.ReadFile(path)
+	meta, err := ReadEpisodeMeta(path)
+	return meta.Season, meta.Episode, meta.HasNumbers, err
+}
+
+// EpisodeInfo is what an episode NFO says about its episode.
+type EpisodeInfo struct {
+	Season     int
+	Episode    int
+	HasNumbers bool
+	// UniqueID is the video ID ytvault wrote. A media server that rewrites
+	// the NFO may leave it alone, or drop it.
+	UniqueID string
+}
+
+// ReadEpisodeMeta reads an episode NFO and returns what it says about its
+// episode. The file is not read whole: a media server can write an NFO of
+// any size, and reading it into memory is not worth the risk.
+func ReadEpisodeMeta(path string) (EpisodeInfo, error) {
+	var meta EpisodeInfo
+	data, err := readNFOSnippet(path)
 	if err != nil {
-		return 0, 0, false, err
+		return meta, err
 	}
-	season, episode, ok = decodeEpisodeNumbers(data)
-	return season, episode, ok, nil
+	meta = decodeEpisodeMeta(data)
+	return meta, nil
+}
+
+func decodeEpisodeMeta(data []byte) EpisodeInfo {
+	var meta EpisodeInfo
+	var n episodeNumbers
+	if err := xml.Unmarshal(data, &n); err != nil {
+		return meta
+	}
+	if n.Season != nil && n.Episode != nil && *n.Season >= 0 && *n.Episode >= 1 {
+		meta.Season, meta.Episode, meta.HasNumbers = *n.Season, *n.Episode, true
+	}
+	meta.UniqueID = n.ID
+	return meta
 }
 
 func decodeEpisodeNumbers(data []byte) (season, episode int, ok bool) {
-	var n episodeNumbers
-	if err := xml.Unmarshal(data, &n); err != nil {
-		return 0, 0, false
-	}
-	if n.Season == nil || n.Episode == nil || *n.Season < 0 || *n.Episode < 1 {
-		return 0, 0, false
-	}
-	return *n.Season, *n.Episode, true
+	meta := decodeEpisodeMeta(data)
+	return meta.Season, meta.Episode, meta.HasNumbers
 }
 
 func writeXML(path string, v any) error {
@@ -85,12 +112,29 @@ func writeXML(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create nfo dir: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+	// A unique temporary name, created exclusively. A fixed one could be a
+	// symbolic link planted in the media directory, and writing through it
+	// would overwrite an arbitrary file.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".ytvault-*.nfo")
+	if err != nil {
+		return fmt.Errorf("create nfo tmp: %w", err)
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(body); err != nil {
+		tmp.Close()
+		os.Remove(name)
 		return fmt.Errorf("write nfo tmp: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return fmt.Errorf("close nfo tmp: %w", err)
+	}
+	if err := os.Chmod(name, 0o644); err != nil {
+		os.Remove(name)
+		return fmt.Errorf("chmod nfo tmp: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		os.Remove(name)
 		return fmt.Errorf("rename nfo: %w", err)
 	}
 	return nil
