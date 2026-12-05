@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
@@ -129,7 +130,10 @@ func buildScheduleCell(sourceID string, kind models.SourceKind, schedBySource ma
 
 // ── Actions cell ──────────────────────────────────────────────────────────────
 
-var retentionOptions = []struct{ v int; l string }{
+var retentionOptions = []struct {
+	v int
+	l string
+}{
 	{0, "Default"},
 	{30, "30 days"},
 	{60, "60 days"},
@@ -170,6 +174,10 @@ func buildActionsCell(sourceID string, kind models.SourceKind, hasSchedule bool,
 			sid, posterBtn, sid,
 		)
 	}
+	seriesBtn := fmt.Sprintf(
+		` <button class="btn-sm btn-gray" title="Migrate existing downloads into the Series layout (moves files on disk; preview shown first)" onclick="reorganizeSource('%s')">Series</button>`,
+		sid,
+	)
 	if kind == models.SourceKindCollection {
 		// Collections: no reindex, no schedule. Poster + retention + cleanup + remove.
 		return fmt.Sprintf(
@@ -180,11 +188,12 @@ func buildActionsCell(sourceID string, kind models.SourceKind, hasSchedule bool,
 				`<span class="src-meta" style="font-size:11px">Retention:</span>`+
 				`%s`+
 				`<button class="btn-sm btn-gray" title="Delete old downloaded media based on retention" onclick="cleanupSource('%s')">Clean up</button>`+
+				`%s`+
 				` <button class="btn-sm btn-orange" title="Remove this collection and all its media" onclick="deleteSource(this,'%s')">Remove</button>`+
 				`</div>`,
 			posterBtn,
 			buildRetentionSelect(sourceID, retentionDays),
-			sid, sid,
+			sid, seriesBtn, sid,
 		)
 	}
 	schedBtn := ""
@@ -206,14 +215,35 @@ func buildActionsCell(sourceID string, kind models.SourceKind, hasSchedule bool,
 			`%s`+
 			`<button class="btn-sm btn-gray" title="Delete old downloaded media based on retention" onclick="cleanupSource('%s')">Clean up</button>`+
 			`%s`+
+			`%s`+
 			` <button class="btn-sm btn-orange" title="Remove this source and all its media" onclick="deleteSource(this,'%s')">Remove</button>`+
 			`</div>`,
 		sid, buildDateAfterOptions(dateAfter),
 		sid, sid,
 		schedBtn,
 		buildRetentionSelect(sourceID, retentionDays),
-		sid, posterBtn, sid,
+		sid, posterBtn, seriesBtn, sid,
 	)
+}
+
+// reorganizeResultShort renders the compact JSON task result as a short
+// one-line summary for the Tasks table.
+func reorganizeResultShort(result string) string {
+	var s struct {
+		DryRun   bool `json:"dryRun"`
+		Migrated int  `json:"migrated"`
+		Skipped  int  `json:"skipped"`
+		Failed   int  `json:"failed"`
+		Sources  int  `json:"sources"`
+	}
+	if err := json.Unmarshal([]byte(result), &s); err != nil {
+		return "done"
+	}
+	label := "moved"
+	if s.DryRun {
+		label = "preview"
+	}
+	return fmt.Sprintf("%s: %d %s · %d skipped · %d failed", label, s.Migrated, label, s.Skipped, s.Failed)
 }
 
 // ── Main handler ──────────────────────────────────────────────────────────────
@@ -329,11 +359,21 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			mediaCount, doneCount,
 			html.EscapeString(s.ID),
 			urlLine,
-			func() string { if isActive { return " source-progress-active" }; return "" }(), pct,
+			func() string {
+				if isActive {
+					return " source-progress-active"
+				}
+				return ""
+			}(), pct,
 			buildActionsCell(s.ID, s.Kind,
 				func() bool { _, ok := schedBySource[s.ID]; return ok }(),
 				s.RetentionDays,
-				func() string { if sc, ok := schedBySource[s.ID]; ok { return sc.DateAfter }; return "" }(),
+				func() string {
+					if sc, ok := schedBySource[s.ID]; ok {
+						return sc.DateAfter
+					}
+					return ""
+				}(),
 			),
 		))
 	}
@@ -378,7 +418,12 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		}
 		pinBtn := fmt.Sprintf(
 			`<span style="cursor:pointer;font-size:16px;color:%s" title="%s" onclick="togglePin('%s',this)">%s</span> `,
-			func() string { if m.Pinned { return "#fbbf24" }; return "#4b5563" }(),
+			func() string {
+				if m.Pinned {
+					return "#fbbf24"
+				}
+				return "#4b5563"
+			}(),
 			pinTitle, mid, pinIcon,
 		)
 		action := pinBtn
@@ -474,6 +519,8 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		typeLabel := "Index"
 		if t.Type == "download" {
 			typeLabel = "Download"
+		} else if t.Type == "reorganize" {
+			typeLabel = "Reorganize"
 		}
 
 		// Resolve entity to human name
@@ -530,13 +577,22 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			}
 		}
 		createdAt := t.CreatedAt.UTC().Format("2006-01-02 15:04")
+		resultCell := ""
+		if t.Result != "" {
+			summary := html.EscapeString(reorganizeResultShort(t.Result))
+			resultCell = fmt.Sprintf(
+				` <span class="src-meta" title="%s" style="cursor:help;font-size:11px;color:var(--text-secondary)">%s</span>`,
+				html.EscapeString(t.Result), summary,
+			)
+		}
 		taskRows = append(taskRows, fmt.Sprintf(
-			`<tr data-status="%s"><td>%s</td><td title="%s">%s</td><td>%s</td><td class="src-meta">%s</td><td class="row-actions">%s</td></tr>`,
+			`<tr data-status="%s"><td>%s</td><td title="%s">%s</td><td>%s</td><td class="src-meta">%s%s</td><td class="row-actions">%s</td></tr>`,
 			html.EscapeString(string(t.Status)),
 			html.EscapeString(typeLabel),
 			html.EscapeString(entityName), html.EscapeString(entityName),
 			statusCell,
 			createdAt,
+			resultCell,
 			action,
 		))
 	}
@@ -1311,6 +1367,84 @@ tr[data-status="queued"] td{opacity:0.6}
       <span id="cfg-status" class="src-meta" style="margin-left:8px"></span>
     </div>
   </div>
+
+  <div class="card">
+    <div class="card-header"><span class="card-title">Media Server (Emby / Jellyfin)</span></div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text);cursor:pointer;margin-bottom:10px">
+      <input type="checkbox" id="cfg-series-enabled" style="width:auto;margin:0"> Organize downloads as TV series (Season folders + .nfo + thumbnails)
+    </label>
+    <div class="form-row">
+      <label>Season granularity</label>
+      <select id="cfg-series-granularity">
+        <option value="year">Year — Season 2026 (recommended)</option>
+        <option value="month">Month — Season 202612</option>
+        <option value="week">Week — Season 202649</option>
+        <option value="single">Single — Season 1</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label>Episode numbering</label>
+      <select id="cfg-series-numbering">
+        <option value="date">Date code — stable, never renumbers (recommended)</option>
+        <option value="ascending">Ascending — oldest = E1</option>
+        <option value="descending">Descending — newest = E1</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label>Series root folder</label>
+      <input type="text" id="cfg-series-root" placeholder="Series" style="max-width:220px">
+    </div>
+    <div style="margin:10px 0;padding:12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:10px">
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;margin-bottom:6px">
+        <input type="checkbox" id="cfg-series-nfo" style="width:auto;margin:0"> Write .nfo metadata (tvshow.nfo / episode .nfo)
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;margin-bottom:6px">
+        <input type="checkbox" id="cfg-series-thumbs" style="width:auto;margin:0"> Download thumbnails (poster.jpg / &lt;episode&gt;-thumb.jpg)
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer">
+        <input type="checkbox" id="cfg-series-renumber" style="width:auto;margin:0"> Auto-renumber seasons on new downloads (descending only)
+      </label>
+    </div>
+    <p class="src-meta" style="margin:0 0 6px 0">Episodes go to <span class="mono-sm">&lt;download dir&gt;/Series/&lt;series&gt;/Season …/</span> — point your Emby/Jellyfin TV library at that folder. Use the "Series" button on a source to migrate its existing downloads (moves files on disk, preview shown first).</p>
+    <p class="src-meta" style="margin:0 0 6px 0;color:var(--danger-text)">Descending + auto-renumber renames episodes on every new download; media servers may briefly show duplicate entries until a rescan. Auto-renumber is off by default — new episodes then append after the highest number.</p>
+    <p class="src-meta" style="margin:0">Month/Week granularity produces large season numbers (202612 / 202649); clients render them correctly but they sort oddly in "by episode" views.</p>
+    <div style="margin-top:12px">
+      <button class="btn-primary" onclick="withLoading(this,saveConfig)">Save Settings</button>
+      <span id="cfg-series-status" class="src-meta" style="margin-left:8px"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-header"><span class="card-title">About</span></div>
+    <div class="about-meta" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px">
+      <span style="font-weight:600;font-size:16px;color:var(--text)">YtVault</span>
+      <span id="about-version" class="mono-sm" style="background:var(--badge-muted-bg);border:1px solid var(--border);border-radius:6px;padding:2px 8px;font-family:monospace;font-size:12px;color:var(--text-secondary)">…</span>
+    </div>
+    <div class="src-meta" style="font-size:11px;margin-bottom:12px">commit <span id="about-commit" class="mono-sm" style="font-family:monospace">…</span></div>
+    <div class="about-links" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+      <a class="btn-sm btn-gray about-link" href="https://github.com/AC13139/ytvault" target="_blank" rel="noopener noreferrer" title="Star on GitHub" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+        Star on GitHub
+      </a>
+      <a class="btn-sm btn-gray about-link" href="https://hub.docker.com/r/ac13139/ytvault" target="_blank" rel="noopener noreferrer" title="Pull on Docker Hub" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>
+        Pull on Docker Hub
+      </a>
+      <a class="btn-sm btn-gray about-link" href="https://github.com/AC13139/ytvault/issues/new" target="_blank" rel="noopener noreferrer" title="Report an issue" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+        Report an issue
+      </a>
+      <a class="btn-sm btn-gray about-link" href="https://github.com/AC13139/ytvault/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" title="GPL-3.0 License" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+        GPL-3.0 License
+      </a>
+    </div>
+    <div class="about-pull" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="src-meta" style="font-size:12px">Run the current release:</span>
+      <code id="about-pull-cmd" class="mono-sm" style="background:var(--badge-muted-bg);border:1px solid var(--border);border-radius:6px;padding:3px 8px;font-family:monospace;font-size:12px;color:var(--text)">docker pull ac13139/ytvault:latest</code>
+      <button id="about-copy-btn" class="btn-sm btn-gray" onclick="copyPullCmd(this)" title="Copy to clipboard">Copy</button>
+    </div>
+  </div>
 </div>
 
 </div>
@@ -1348,7 +1482,36 @@ function showTab(name){
   if(c)c.classList.add('active');
   if(b)b.classList.add('active');
   location.hash=name;
-  if(name==='settings')loadConfig();
+  if(name==='settings'){loadConfig();loadAbout();}
+}
+async function loadAbout(){
+  try{
+    const res=await fetch('/api/v1/version');
+    if(!res.ok)return;
+    const d=await res.json();
+    const version=d.version||'unknown';
+    const commit=d.commit||'unknown';
+    // Display version with v-prefix for semver, otherwise as-is (dev-xxx, beta-xxx)
+    const display=(/^\d+\.\d+\.\d+/.test(version))?'v'+version:version;
+    document.getElementById('about-version').textContent=display;
+    document.getElementById('about-commit').textContent=commit;
+    // Docker pull command: use version for tagged releases, "latest" for dev/beta
+    const pullTag=(/^\d+\.\d+\.\d+/.test(version))?version:'latest';
+    document.getElementById('about-pull-cmd').textContent='docker pull ac13139/ytvault:'+pullTag;
+  }catch(e){/* leave placeholders */}
+}
+function copyPullCmd(btn){
+  const txt=document.getElementById('about-pull-cmd').textContent;
+  const orig=btn.textContent;
+  const restore=()=>{btn.textContent=orig;};
+  const ok=()=>{btn.textContent='Copied';setTimeout(restore,1500);};
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(txt).then(ok).catch(()=>{
+      const ta=document.createElement('textarea');ta.value=txt;document.body.appendChild(ta);ta.select();try{document.execCommand('copy');ok();}catch(_){restore();}ta.remove();
+    });
+  }else{
+    const ta=document.createElement('textarea');ta.value=txt;document.body.appendChild(ta);ta.select();try{document.execCommand('copy');ok();}catch(_){restore();}ta.remove();
+  }
 }
 function toast(msg,type){
   const d=document.createElement('div');
@@ -1415,11 +1578,37 @@ async function searchYT(){
   }
   data.results.forEach(r=>{
     const dur=r.duration>0?(Math.floor(r.duration/60)+'m'+(r.duration%%60)+'s'):'—';
+    // Build the row with DOM APIs rather than innerHTML: the title and
+    // channel come from YouTube, so they are attacker-controlled. Setting
+    // textContent never parses markup.
     const d=document.createElement('div');
     d.className='media-row';
-    d.innerHTML='<div class="thumb-wrap"><img src="https://img.youtube.com/vi/'+r.id+'/mqdefault.jpg" loading="lazy" onerror="this.style.display=\'none\'"></div>'+
-      '<div class="media-info"><span class="m-title" title="'+r.title.replace(/"/g,'&amp;quot;')+'">'+r.title+'</span><span class="m-sub">'+(r.channel||'—')+' &middot; '+dur+'</span></div>'+
-      '<button class="btn-sm btn-blue" onclick="selectResult(\''+r.url.replace(/'/g,"\\'")+'\')">Select</button>';
+    const thumb=document.createElement('div');
+    thumb.className='thumb-wrap';
+    const img=document.createElement('img');
+    img.src='https://img.youtube.com/vi/'+encodeURIComponent(r.id)+'/mqdefault.jpg';
+    img.loading='lazy';
+    img.alt='';
+    img.addEventListener('error',()=>{img.style.display='none';});
+    thumb.appendChild(img);
+    const info=document.createElement('div');
+    info.className='media-info';
+    const title=document.createElement('span');
+    title.className='m-title';
+    title.textContent=r.title||'';
+    title.title=r.title||'';
+    const sub=document.createElement('span');
+    sub.className='m-sub';
+    sub.textContent=(r.channel||'—')+' · '+dur;
+    info.appendChild(title);
+    info.appendChild(sub);
+    const btn=document.createElement('button');
+    btn.className='btn-sm btn-blue';
+    btn.textContent='Select';
+    btn.addEventListener('click',()=>selectResult(r.url));
+    d.appendChild(thumb);
+    d.appendChild(info);
+    d.appendChild(btn);
     tbody.appendChild(d);
   });
 }
@@ -1872,6 +2061,7 @@ function initPager(tbodyId,pagerId,defaultSize){
   render();
   return api;
 }
+let cfgSeriesBase=null;
 async function loadConfig(){
   try{
     // Restore design theme selector
@@ -1889,7 +2079,27 @@ async function loadConfig(){
     setSelect('cfg-retention',String(c.defaultRetentionDays||0));
     document.getElementById('cfg-pl-folder').checked=c.playlistFolderOverride!==false;
     document.getElementById('cfg-pl-file').checked=c.playlistFileOverride!==false;
+    const s=c.series||{};
+    cfgSeriesBase=s;
+    document.getElementById('cfg-series-enabled').checked=!!s.enabled;
+    setSelect('cfg-series-granularity',s.seasonGranularity||'year');
+    setSelect('cfg-series-numbering',s.episodeNumbering||'date');
+    document.getElementById('cfg-series-root').value=s.rootFolder||'Series';
+    document.getElementById('cfg-series-nfo').checked=s.writeNfo!==false;
+    document.getElementById('cfg-series-thumbs').checked=s.writeThumbnails!==false;
+    document.getElementById('cfg-series-renumber').checked=!!s.renumberOnDownload;
   }catch(e){}
+}
+function seriesConfigBody(){
+  return Object.assign({},cfgSeriesBase||{},{
+    enabled:document.getElementById('cfg-series-enabled').checked,
+    seasonGranularity:document.getElementById('cfg-series-granularity').value,
+    episodeNumbering:document.getElementById('cfg-series-numbering').value,
+    rootFolder:(document.getElementById('cfg-series-root').value||'Series').trim(),
+    writeNfo:document.getElementById('cfg-series-nfo').checked,
+    writeThumbnails:document.getElementById('cfg-series-thumbs').checked,
+    renumberOnDownload:document.getElementById('cfg-series-renumber').checked
+  });
 }
 async function saveConfig(){
   const body={
@@ -1899,10 +2109,34 @@ async function saveConfig(){
     playlistFileOverride:document.getElementById('cfg-pl-file').checked,
     videoFormat:document.getElementById('cfg-format').value,
     maxConcurrent:parseInt(document.getElementById('cfg-concurrent').value)||1,
-    defaultRetentionDays:parseInt(document.getElementById('cfg-retention').value)||0
+    defaultRetentionDays:parseInt(document.getElementById('cfg-retention').value)||0,
+    series:seriesConfigBody()
   };
   const res=await fetch('/api/v1/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   if(res.ok){toast('Settings saved','ok');}else{toast('Failed to save','err');}
+}
+async function reorganizeSource(sourceId){
+  try{
+    const q=sourceId?('?sourceId='+encodeURIComponent(sourceId)):'';
+    const res=await fetch('/api/v1/media/reorganize/preview'+q);
+    const d=await res.json();
+    const list=(d.previews||[]).filter(p=>p.enabled);
+    if(!list.length){toast('Series organization is disabled — enable it in Settings first','err');return;}
+    let line='Series migration preview:\n';
+    let total=0;
+    list.forEach(p=>{
+      total+=p.wouldMove;
+      line+='\n"'+p.seriesTitle+'": move '+p.wouldMove+', already organized '+p.alreadyOrganized+
+        ', no date yet '+p.missingDates+(p.skippedActive?', skipped '+p.skippedActive:'');
+      (p.episodes||[]).slice(0,5).forEach(e=>{line+='\n  '+e;});
+      if((p.episodes||[]).length>5)line+='\n  …';
+    });
+    line+='\n\nThis MOVES '+total+' file(s) on disk under the Series folder. Start migration now?';
+    if(!confirm(line))return;
+    const r2=await fetch('/api/v1/media/reorganize',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sourceId:sourceId||'',dryRun:false})});
+    if(r2.ok){toast('Reorganize task started — see Tasks','ok');showTab('tasks');}
+    else{const e2=await r2.json().catch(()=>({}));toast(e2.message||e2.error||'Failed to start','err');}
+  }catch(e){toast('Preview failed','err');}
 }
 window.onload=function(){
   // Restore theme
@@ -2001,16 +2235,16 @@ window.onbeforeunload=function(){sessionStorage.setItem('scrollY',window.scrollY
 	}
 
 	_, _ = w.Write([]byte(fmt.Sprintf(page,
-		len(sources), len(allMedia), len(tasks), len(schedules),         // sidebar counts
-		ckNavBadge,                                                       // cookies badge in sidebar
-		addDateAfterOpts,                                                // add-source date filter options
-		collectionOpts.String(),                                          // collection dropdown options
-		len(sources), strings.Join(sourceRows, ""),                      // sources tab: title, rows
+		len(sources), len(allMedia), len(tasks), len(schedules), // sidebar counts
+		ckNavBadge,                                 // cookies badge in sidebar
+		addDateAfterOpts,                           // add-source date filter options
+		collectionOpts.String(),                    // collection dropdown options
+		len(sources), strings.Join(sourceRows, ""), // sources tab: title, rows
 		len(allMedia), mediaFilterOptions, strings.Join(mediaRows, ""), // media tab
-		len(tasks), strings.Join(taskRows, ""),                         // tasks tab
-		len(schedules), strings.Join(schedRows, ""),                    // schedules tab
-		ckLoginWarning,                                                  // cookies tab: login warning banner
-		ckStatusBadge, ckPathDisplay, ckSize, ckMtime,                  // cookies tab: status, path, size, mtime
-		autoRefreshJS,                                                   // auto-refresh if running tasks
+		len(tasks), strings.Join(taskRows, ""), // tasks tab
+		len(schedules), strings.Join(schedRows, ""), // schedules tab
+		ckLoginWarning,                                // cookies tab: login warning banner
+		ckStatusBadge, ckPathDisplay, ckSize, ckMtime, // cookies tab: status, path, size, mtime
+		autoRefreshJS, // auto-refresh if running tasks
 	)))
 }

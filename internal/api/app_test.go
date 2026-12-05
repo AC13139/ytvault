@@ -12,7 +12,13 @@ import (
 
 func newTestApp(t *testing.T) *App {
 	t.Helper()
-	app, err := NewApp(filepath.Join(t.TempDir(), "state.json"), t.TempDir(), filepath.Join(t.TempDir(), "cookies.txt"))
+	app, err := NewApp(Config{
+		DataPath:    filepath.Join(t.TempDir(), "state.json"),
+		DownloadDir: t.TempDir(),
+		CookiesPath: filepath.Join(t.TempDir(), "cookies.txt"),
+		Version:     "test",
+		Commit:      "test",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +376,9 @@ func TestListSourceMediaReturnsEmptyArrayForNewSource(t *testing.T) {
 		t.Fatalf("create status = %d", createW.Code)
 	}
 	var createResp struct {
-		Source struct{ ID string `json:"id"` } `json:"source"`
+		Source struct {
+			ID string `json:"id"`
+		} `json:"source"`
 	}
 	if err := json.Unmarshal(createW.Body.Bytes(), &createResp); err != nil {
 		t.Fatal(err)
@@ -416,7 +424,9 @@ func TestDownloadAllReturnsZeroCountForSourceWithNoMedia(t *testing.T) {
 		t.Fatalf("create status = %d", createW.Code)
 	}
 	var createResp struct {
-		Source struct{ ID string `json:"id"` } `json:"source"`
+		Source struct {
+			ID string `json:"id"`
+		} `json:"source"`
 	}
 	if err := json.Unmarshal(createW.Body.Bytes(), &createResp); err != nil {
 		t.Fatal(err)

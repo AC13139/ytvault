@@ -2,6 +2,13 @@
 
 Self-hosted YouTube archive system. Add channels, playlists, or individual videos — YtVault indexes them, schedules recurring scans, and downloads everything to your own storage.
 
+[![CI](https://github.com/AC13139/ytvault/actions/workflows/ci.yml/badge.svg)](https://github.com/AC13139/ytvault/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/AC13139/ytvault/actions/workflows/codeql.yml/badge.svg)](https://github.com/AC13139/ytvault/actions/workflows/codeql.yml)
+[![Security](https://github.com/AC13139/ytvault/actions/workflows/security.yml/badge.svg)](https://github.com/AC13139/ytvault/actions/workflows/security.yml)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/AC13139/ytvault/badge)](https://api.securityscorecards.dev/projects/github.com/AC13139/ytvault)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![Docker](https://img.shields.io/docker/pulls/ac13139/ytvault?logo=docker)](https://hub.docker.com/r/ac13139/ytvault)
+
 ## Screenshots
 
 | Sources | Add New Source |
@@ -21,6 +28,7 @@ Self-hosted YouTube archive system. Add channels, playlists, or individual video
 - **Downloading** — downloads video+audio merged to MP4 via `ffmpeg`
 - **Scheduler** — set per-source intervals (1h–1 week); auto-download newly found videos
 - **Media management** — pin videos, per-source retention policies, auto-cleanup
+- **Series mode (Emby / Jellyfin)** — organize downloads as TV shows: `Series/<name>/Season …/` folders, `tvshow.nfo` + episode `.nfo` metadata, thumbnails, year/month/week seasons, stable date-based episode numbers, and a one-time migration for existing libraries
 - **Themes** — YouTube 2026 (dark/light) and Classic Obsidian Glass (dark/light)
 - **Web UI** — sidebar navigation, video thumbnails, responsive design
 - **REST API** — full HTTP API for scripting and automation
@@ -32,7 +40,7 @@ Self-hosted YouTube archive system. Add channels, playlists, or individual video
 
 > **Docker is the recommended way to run YtVault.** The image includes all dependencies (yt-dlp, ffmpeg, Node.js, Python) pre-configured and supports `linux/amd64` and `linux/arm64`.
 >
-> **Tip:** For production use, pin a specific version tag (e.g. `ac13139/ytvault:1.1.0`) instead of `:latest`. The `:latest` tag updates on every commit to `main` and may contain unreleased changes.
+> **Tip:** For production use, pin a specific version tag (e.g. `ac13139/ytvault:1.1.0`) instead of `:latest`. The `:latest` tag updates on every commit to `main` and is also rebuilt weekly so base images and `yt-dlp` stay current — it may contain unreleased changes.
 
 ### Docker Compose (recommended)
 
@@ -167,6 +175,7 @@ The home page. Manage your YouTube sources.
 - **Schedule** — set up recurring auto-scan (channel/playlist only)
 - **Retention** — set per-source cleanup policy (delete old downloaded media)
 - **Clean up** — manually run retention cleanup
+- **Series** — migrate this source's existing downloads into the series layout (shows a preview first; moves files on disk)
 - **View** — jump to the Media tab filtered to this source
 
 ### Media Library
@@ -232,12 +241,16 @@ All settings are environment variables:
 | `YTVAULT_DATA_PATH` | `/data/state.json` | State file path |
 | `YTVAULT_DOWNLOAD_PATH` | `/data/downloads` | Download directory |
 | `YTVAULT_COOKIES_PATH` | `/data/cookies.txt` | Path to cookies file |
+| `YTVAULT_AUTH_USER` | *(unset)* | HTTP Basic auth user. Requires `YTVAULT_AUTH_PASSWORD` too |
+| `YTVAULT_AUTH_PASSWORD` | *(unset)* | HTTP Basic auth password. Requires `YTVAULT_AUTH_USER` too |
 
 **CLI:**
 
 | Variable | Default | Description |
 |---|---|---|
 | `YTVAULT_API` | `http://127.0.0.1:8080` | API base URL |
+| `YTVAULT_AUTH_USER` | *(unset)* | Username for HTTP Basic auth |
+| `YTVAULT_AUTH_PASSWORD` | *(unset)* | Password for HTTP Basic auth |
 
 ---
 
@@ -257,6 +270,8 @@ yd source add playlist <url>             # add a playlist source
 yd source add channel  <url>             # add a channel source
 yd task list                             # list all tasks
 yd task run <task_id>                    # stub-complete a queued task
+yd media reorganize [--dry-run]          # one-time migration into series layout (all sources)
+yd media reorganize --source <id>        # migrate a single source
 ```
 
 ---
@@ -276,6 +291,10 @@ yd task run <task_id>                    # stub-complete a queued task
 | `PUT` | `/api/v1/sources/{id}/retention` | Set retention policy |
 | `GET` | `/api/v1/sources/{id}/cleanup-preview` | Preview cleanup |
 | `POST` | `/api/v1/sources/{id}/cleanup` | Run cleanup |
+| `GET` | `/api/v1/sources/{id}/series` | Get the source's series settings |
+| `PUT` | `/api/v1/sources/{id}/series` | Set series override (`null` body = inherit global) |
+| `PUT` | `/api/v1/sources/{id}/series-title` | Rename the series display name |
+| `GET` | `/api/v1/sources/{id}/series/plan` | Preview the planned series layout (read-only) |
 
 ### Collections
 
@@ -294,6 +313,8 @@ yd task run <task_id>                    # stub-complete a queued task
 | `POST` | `/api/v1/media/{id}/pin` | Toggle pin status |
 | `DELETE` | `/api/v1/media/{id}` | Remove media (deletes file) |
 | `POST` | `/api/v1/media/download-all-pending` | Download all pending/failed |
+| `GET` | `/api/v1/media/reorganize/preview?sourceId=` | Preview the one-time series migration (`sourceId` optional = all sources) |
+| `POST` | `/api/v1/media/reorganize` | Start the one-time series migration task: `{"sourceId":"","dryRun":false}` |
 
 ### Tasks
 
@@ -333,7 +354,7 @@ yd task run <task_id>                    # stub-complete a queued task
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/config` | Get current config |
-| `PUT` | `/api/v1/config` | Update config |
+| `PUT` | `/api/v1/config` | Update config (partial update: omitted fields are preserved) |
 | `GET` | `/api/v1/youtube/search?q=keywords` | Search YouTube |
 | `GET` | `/api/v1/youtube/probe?url=URL` | Diagnostic: test index a URL |
 | `GET` | `/healthz` | Health check |
@@ -367,6 +388,53 @@ internal/
   yt/         YouTube URL normalisation
   ytdlp/      yt-dlp wrapper (index, download, search)
 ```
+
+---
+
+## Security
+
+> ⚠️ **YtVault has no authentication by default.** Every API endpoint —
+> including destructive ones like creating sources, triggering downloads, and
+> uploading cookies — is open to anyone who can reach the port.
+>
+> **Turn it on.** Set `YTVAULT_AUTH_USER` and `YTVAULT_AUTH_PASSWORD` to put
+> the whole API behind HTTP Basic auth. The browser prompts once and the web
+> UI needs no changes; the CLI picks up the same two variables. `/healthz`
+> stays open so container healthchecks keep working.
+>
+> ```
+> environment:
+>   YTVAULT_AUTH_USER: admin
+>   YTVAULT_AUTH_PASSWORD: choose-a-long-random-password
+> ```
+>
+> Without it, **run YtVault on a trusted network only** — do not expose port
+> 8080 to the internet. Put it behind an authenticating reverse proxy
+> (Caddy/nginx/Traefik) with TLS, bind it to localhost with
+> `YTVAULT_ADDR=127.0.0.1:8080`, or reach it over a VPN.
+
+Your `cookies.txt` is a **logged-in YouTube session** — treat it as a password.
+
+Full details, the security model, and the reporting process are in
+**[SECURITY.md](SECURITY.md)**.
+
+### Automated security checks
+
+Every push and pull request runs:
+
+| Check | Tool |
+|---|---|
+| Static analysis | [CodeQL](https://github.com/github/codeql) (`security-extended`) |
+| Known vulnerabilities | [`govulncheck`](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) |
+| Dependency review | [`dependency-review-action`](https://github.com/actions/dependency-review-action) |
+| Formatting / vet / tests | `gofmt`, `go vet`, `go test -race` |
+| Dependency updates | [Dependabot](https://docs.github.com/en/code-security/dependabot) (Actions, Docker, Go) |
+| Container image CVEs | [Trivy](https://github.com/aquasecurity/trivy) scan of the published image |
+| Secret detection | [Secret scanning](https://docs.github.com/en/code-security/secret-scanning) + push protection |
+| Supply-chain posture | [OpenSSF Scorecard](https://github.com/ossf/scorecard) |
+
+Report vulnerabilities privately via
+[GitHub Security Advisories](https://github.com/AC13139/ytvault/security/advisories/new) — please don't open a public issue.
 
 ---
 

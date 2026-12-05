@@ -4,8 +4,8 @@ package worker
 import (
 	"context"
 	"fmt"
-	"log"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,14 +23,30 @@ type Worker struct {
 	store       *store.Store
 	downloadDir string
 
-	mu      sync.Mutex
-	cancels map[string]context.CancelFunc // taskID → cancel
-	dlSem   chan struct{}                 // download concurrency limiter
+	mu       sync.Mutex
+	cancels  map[string]context.CancelFunc // taskID → cancel
+	dlSem    chan struct{}                 // download concurrency limiter
+	srcLocks map[string]*sync.Mutex        // sourceID → per-source serialization
 }
 
 // New creates a Worker. downloadDir is where video files are saved.
 func New(s *store.Store, downloadDir string) *Worker {
 	return &Worker{store: s, downloadDir: downloadDir, cancels: make(map[string]context.CancelFunc)}
+}
+
+// lockSource serializes series-layout work per source so concurrent
+// downloads of the same source cannot race on planning and renaming.
+// Returns the unlock function.
+func (w *Worker) lockSource(sourceID string) func() {
+	w.mu.Lock()
+	mu := w.srcLocks[sourceID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		w.srcLocks[sourceID] = mu
+	}
+	w.mu.Unlock()
+	mu.Lock()
+	return func() { mu.Unlock() }
 }
 
 // CancelTask stops a running task.
@@ -111,6 +127,15 @@ func (w *Worker) execute(ctx context.Context, task models.Task) {
 				log.Printf("worker: mark running %s: %v", task.ID, err)
 			}
 			execErr = w.runDownload(ctx, task)
+		}
+	case "reorganize":
+		// One-time library migration (Issue #15). No download semaphore —
+		// it moves files rather than fetching them from the network.
+		if _, err := w.store.MarkTaskRunning(task.ID); err != nil {
+			log.Printf("worker: mark running %s: %v", task.ID, err)
+			execErr = err
+		} else {
+			execErr = w.runReorganize(ctx, task)
 		}
 	default:
 		execErr = fmt.Errorf("unknown task type: %s", task.Type)
@@ -248,6 +273,12 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) error {
 		return err
 	}
 
+	// Series mode takes over path planning (season dirs, episode numbers,
+	// NFO, thumbnails). Legacy template behavior is untouched when disabled.
+	if src, ok := w.store.GetSource(item.SourceID); ok && w.seriesOptions(src).Enabled {
+		return w.runDownloadSeries(ctx, task, item)
+	}
+
 	cfg := w.store.GetConfig()
 	// Use playlist-specific template if the source is a playlist or collection
 	tmpl := cfg.FilenameTemplate
@@ -259,6 +290,10 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) error {
 	if src, ok := w.store.GetSource(item.SourceID); ok {
 		// Sanitize title for path safety (critical for user-named collections)
 		title := store.SanitizeCollectionName(src.Title)
+		// A literal % in the name would be read as a yt-dlp output field
+		// and expanded into the path. %% is yt-dlp's escape for a
+		// literal percent sign.
+		title = strings.ReplaceAll(title, "%", "%%")
 		tmpl = strings.Replace(tmpl, "%(playlist_title,uploader,channel,id)s", title, 1)
 	}
 	if item.PlaylistIndex > 0 {

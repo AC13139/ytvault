@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ytvault/internal/models"
+	"ytvault/internal/netguard"
 	"ytvault/internal/scheduler"
 	"ytvault/internal/store"
 	"ytvault/internal/worker"
@@ -25,27 +26,52 @@ type App struct {
 	scheduler   *scheduler.Scheduler
 	cookiesPath string
 	downloadDir string
+	version     string
+	commit      string
+	auth        *basicAuth
 
 	// Cached cookie validation result
 	cookiesMu         sync.Mutex
-	cookiesValid      *bool  // nil = not tested
+	cookiesValid      *bool // nil = not tested
 	cookiesValidMsg   string
 	cookiesValidAt    time.Time
 	cookiesValidMtime time.Time
 }
 
-func NewApp(dataPath, downloadDir, cookiesPath string) (*App, error) {
-	if err := os.MkdirAll(downloadDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create download dir %s: %w", downloadDir, err)
+// Config holds the settings App needs at construction time.
+type Config struct {
+	DataPath    string
+	DownloadDir string
+	CookiesPath string
+	Version     string
+	Commit      string
+	// AuthUser and AuthPassword enable HTTP Basic authentication when
+	// both are set. Leaving them empty keeps the API unauthenticated.
+	AuthUser     string
+	AuthPassword string
+}
+
+func NewApp(cfg Config) (*App, error) {
+	if err := os.MkdirAll(cfg.DownloadDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create download dir %s: %w", cfg.DownloadDir, err)
 	}
-	s, err := store.New(dataPath)
+	s, err := store.New(cfg.DataPath)
 	if err != nil {
 		return nil, err
 	}
-	w := worker.New(s, downloadDir)
+	w := worker.New(s, cfg.DownloadDir)
 	sc := scheduler.New(s, w)
 	sc.Start()
-	return &App{store: s, worker: w, scheduler: sc, cookiesPath: cookiesPath, downloadDir: downloadDir}, nil
+	return &App{
+		store:       s,
+		worker:      w,
+		scheduler:   sc,
+		cookiesPath: cfg.CookiesPath,
+		downloadDir: cfg.DownloadDir,
+		version:     cfg.Version,
+		commit:      cfg.Commit,
+		auth:        newBasicAuth(cfg.AuthUser, cfg.AuthPassword),
+	}, nil
 }
 
 // Close stops background goroutines. Call on server shutdown.
@@ -81,6 +107,12 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/sources/{id}/cleanup-preview", a.handleCleanupPreview)
 	mux.HandleFunc("POST /api/v1/sources/{id}/cleanup", a.handleCleanup)
 	mux.HandleFunc("PUT /api/v1/sources/{id}/retention", a.handleSetRetention)
+	mux.HandleFunc("GET /api/v1/sources/{id}/series", a.handleGetSourceSeries)
+	mux.HandleFunc("PUT /api/v1/sources/{id}/series", a.handlePutSourceSeries)
+	mux.HandleFunc("PUT /api/v1/sources/{id}/series-title", a.handlePutSourceSeriesTitle)
+	mux.HandleFunc("GET /api/v1/sources/{id}/series/plan", a.handleGetSourceSeriesPlan)
+	mux.HandleFunc("POST /api/v1/media/reorganize", a.handleReorganizeMedia)
+	mux.HandleFunc("GET /api/v1/media/reorganize/preview", a.handleReorganizePreview)
 	mux.HandleFunc("POST /api/v1/media/download-all-pending", a.handleDownloadAllPending)
 	mux.HandleFunc("POST /api/v1/tasks/{id}/execute", a.handleExecuteTask)
 	mux.HandleFunc("POST /api/v1/tasks/{id}/cancel", a.handleCancelTask)
@@ -92,6 +124,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/config", a.handleGetConfig)
 	mux.HandleFunc("PUT /api/v1/config", a.handleUpdateConfig)
 	mux.HandleFunc("GET /api/v1/health-summary", a.handleHealthSummary)
+	mux.HandleFunc("GET /api/v1/version", a.handleVersion)
 	mux.HandleFunc("GET /api/v1/youtube/search", a.handleYouTubeSearch)
 	mux.HandleFunc("GET /api/v1/youtube/probe", a.handleYouTubeProbe)
 	mux.HandleFunc("GET /api/v1/collections", a.handleListCollections)
@@ -102,7 +135,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/cookies", a.handleCookiesDelete)
 	mux.HandleFunc("POST /api/v1/cookies/validate", a.handleCookiesValidate)
 	mux.HandleFunc("GET /", a.handleIndex)
-	return withJSONLogging(mux)
+	return withSecurityHeaders(withJSONLogging(a.auth.middleware(mux)))
 }
 
 // ── Source handlers ───────────────────────────────────────────────────────────
@@ -126,6 +159,13 @@ func (a *App) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"status":    "ok",
 		"service":   "ytvault-api",
 		"timestamp": time.Now().UTC(),
+	})
+}
+
+func (a *App) handleVersion(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version": a.version,
+		"commit":  a.commit,
 	})
 }
 
@@ -536,6 +576,12 @@ func (a *App) handleYouTubeProbe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_url", "url parameter required")
 		return
 	}
+	// The URL is handed to yt-dlp as a positional argument, so it must be a
+	// YouTube URL and must not be mistaken for a yt-dlp option.
+	if err := yt.ValidateYouTubeURL(url); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_url", err.Error())
+		return
+	}
 	dateAfter := r.URL.Query().Get("dateAfter")
 	title, _, videos, err := ytdlp.Index(url, dateAfter)
 	resp := map[string]any{
@@ -565,10 +611,57 @@ func (a *App) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	var cfg models.Config
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
+	}
+	// PATCH semantics: only fields present in the request are applied, so
+	// older UIs saving a subset can never clobber newer settings (e.g.
+	// config.series). Explicit nulls clear pointer fields.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	cfg := a.store.GetConfig()
+	var patch struct {
+		FolderFormat           *string `json:"folderFormat"`
+		FileFormat             *string `json:"fileFormat"`
+		PlaylistFolderOverride *bool   `json:"playlistFolderOverride"`
+		PlaylistFileOverride   *bool   `json:"playlistFileOverride"`
+		VideoFormat            *string `json:"videoFormat"`
+		MaxConcurrent          *int    `json:"maxConcurrent"`
+		DefaultRetentionDays   *int    `json:"defaultRetentionDays"`
+		Series                 *models.SeriesSettings
+	}
+	if err := json.Unmarshal(raw, &patch); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if v := patch.FolderFormat; v != nil {
+		cfg.FolderFormat = *v
+	}
+	if v := patch.FileFormat; v != nil {
+		cfg.FileFormat = *v
+	}
+	if v := patch.PlaylistFolderOverride; v != nil {
+		cfg.PlaylistFolderOverride = *v
+	}
+	if v := patch.PlaylistFileOverride; v != nil {
+		cfg.PlaylistFileOverride = *v
+	}
+	if v := patch.VideoFormat; v != nil {
+		cfg.VideoFormat = *v
+	}
+	if v := patch.MaxConcurrent; v != nil {
+		cfg.MaxConcurrent = *v
+	}
+	if v := patch.DefaultRetentionDays; v != nil {
+		cfg.DefaultRetentionDays = *v
+	}
+	if _, present := fields["series"]; present {
+		cfg.Series = patch.Series // may be nil (explicit null) to disable
 	}
 	if err := a.store.UpdateConfig(cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, "save_failed", err.Error())
@@ -784,12 +877,13 @@ func (a *App) handleSetPoster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid", "url must be https")
 		return
 	}
-	// SSRF protection: reject private/loopback/metadata URLs
-	for _, blocked := range []string{"localhost", "127.", "10.", "172.16.", "192.168.", "169.254.", "[::1]", "metadata"} {
-		if strings.Contains(strings.ToLower(req.URL), blocked) {
-			writeError(w, http.StatusBadRequest, "invalid", "URL points to a private/internal address")
-			return
-		}
+	// SSRF protection: the URL must resolve only to public addresses. The
+	// client re-checks every resolved address at connect time and
+	// re-validates each redirect hop, so neither a DNS answer that changes
+	// mid-request nor a redirect to an internal host gets through.
+	if err := netguard.ValidateURL(req.URL); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid", "URL is not fetchable: "+err.Error())
+		return
 	}
 	posterDir := filepath.Join(a.downloadDir, ".posters")
 	if err := os.MkdirAll(posterDir, 0o755); err != nil {
@@ -799,15 +893,7 @@ func (a *App) handleSetPoster(w http.ResponseWriter, r *http.Request) {
 	posterPath := filepath.Join(posterDir, src.ID+".jpg")
 	tmp := posterPath + ".tmp"
 
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return fmt.Errorf("too many redirects")
-			}
-			return nil
-		},
-	}
+	client := netguard.Client(10*time.Second, 3)
 	resp, err := client.Get(req.URL)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "fetch_failed", err.Error())
