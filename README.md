@@ -28,6 +28,7 @@ Self-hosted YouTube archive system. Add channels, playlists, or individual video
 - **Downloading** — downloads video+audio merged to MP4 via `ffmpeg`
 - **Scheduler** — set per-source intervals (1h–1 week); auto-download newly found videos
 - **Media management** — pin videos, per-source retention policies, auto-cleanup
+- **Series mode (Emby / Jellyfin)** — organize downloads as TV shows: `Series/<name>/Season …/` folders, `tvshow.nfo` + episode `.nfo` metadata, thumbnails, year/month/week seasons, stable date-based episode numbers, and a one-time migration for existing libraries
 - **Themes** — YouTube 2026 (dark/light) and Classic Obsidian Glass (dark/light)
 - **Web UI** — sidebar navigation, video thumbnails, responsive design
 - **REST API** — full HTTP API for scripting and automation
@@ -174,6 +175,7 @@ The home page. Manage your YouTube sources.
 - **Schedule** — set up recurring auto-scan (channel/playlist only)
 - **Retention** — set per-source cleanup policy (delete old downloaded media)
 - **Clean up** — manually run retention cleanup
+- **Series** — migrate this source's existing downloads into the series layout (shows a preview first; moves files on disk)
 - **View** — jump to the Media tab filtered to this source
 
 ### Media Library
@@ -268,6 +270,8 @@ yd source add playlist <url>             # add a playlist source
 yd source add channel  <url>             # add a channel source
 yd task list                             # list all tasks
 yd task run <task_id>                    # stub-complete a queued task
+yd media reorganize [--dry-run]          # one-time migration into series layout (all sources)
+yd media reorganize --source <id>        # migrate a single source
 ```
 
 ---
@@ -287,6 +291,10 @@ yd task run <task_id>                    # stub-complete a queued task
 | `PUT` | `/api/v1/sources/{id}/retention` | Set retention policy |
 | `GET` | `/api/v1/sources/{id}/cleanup-preview` | Preview cleanup |
 | `POST` | `/api/v1/sources/{id}/cleanup` | Run cleanup |
+| `GET` | `/api/v1/sources/{id}/series` | Get the source's series settings |
+| `PUT` | `/api/v1/sources/{id}/series` | Set series override (`null` body = inherit global) |
+| `PUT` | `/api/v1/sources/{id}/series-title` | Rename the series display name |
+| `GET` | `/api/v1/sources/{id}/series/plan` | Preview the planned series layout (read-only) |
 
 ### Collections
 
@@ -305,6 +313,8 @@ yd task run <task_id>                    # stub-complete a queued task
 | `POST` | `/api/v1/media/{id}/pin` | Toggle pin status |
 | `DELETE` | `/api/v1/media/{id}` | Remove media (deletes file) |
 | `POST` | `/api/v1/media/download-all-pending` | Download all pending/failed |
+| `GET` | `/api/v1/media/reorganize/preview?sourceId=` | Preview the one-time series migration (`sourceId` optional = all sources) |
+| `POST` | `/api/v1/media/reorganize` | Start the one-time series migration task: `{"sourceId":"","dryRun":false}` |
 
 ### Tasks
 
@@ -344,7 +354,7 @@ yd task run <task_id>                    # stub-complete a queued task
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/config` | Get current config |
-| `PUT` | `/api/v1/config` | Update config |
+| `PUT` | `/api/v1/config` | Update config (partial update: omitted fields are preserved) |
 | `GET` | `/api/v1/youtube/search?q=keywords` | Search YouTube |
 | `GET` | `/api/v1/youtube/probe?url=URL` | Diagnostic: test index a URL |
 | `GET` | `/healthz` | Health check |
