@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"ytvault/internal/mediaserver"
 	"ytvault/internal/models"
@@ -94,7 +95,27 @@ func (w *Worker) planSeasonRenumber(opts mediaserver.Options, src models.Source,
 
 // stagePath is the staging name for one of an episode's files.
 func stagePath(dir, itemID, original string) string {
-	return filepath.Join(dir, ".renumber-"+itemID+filepath.Ext(original))
+	return filepath.Join(dir, ".renumber-"+safeFilePart(itemID)+filepath.Ext(original))
+}
+
+// safeFilePart keeps only the characters that are safe in a file name. The
+// item ID comes from the state file, and a state file is a file on disk: an
+// ID carrying a path separator must not move a video out of its season
+// directory.
+func safeFilePart(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "item"
+	}
+	return b.String()
 }
 
 // stageRenumber moves every episode's files to staging names next to their

@@ -378,6 +378,19 @@ func TestRenumberSeasonRecoversStagedFiles(t *testing.T) {
 	}
 }
 
+// TestStagePathStaysInTheDirectory: the item ID comes from the state file,
+// and a state file is a file on disk. An ID carrying a path separator must
+// not move a video out of its season directory.
+func TestStagePathStaysInTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	for _, id := range []string{"../escape", "a/b", "", "..", "media_1"} {
+		p := stagePath(dir, id, filepath.Join(dir, "S2026E1.mp4"))
+		if filepath.Dir(p) != dir {
+			t.Errorf("itemID %q produced %s, outside %s", id, p, dir)
+		}
+	}
+}
+
 // TestRollbackRenumberRestoresSeason: a season that fails halfway through
 // placement — here after its first episode was placed and saved — goes back
 // to exactly its previous files and state, old NFO contents included.
