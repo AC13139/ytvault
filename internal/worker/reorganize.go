@@ -3,10 +3,13 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"ytvault/internal/mediaserver"
@@ -18,13 +21,25 @@ import (
 // rendered by the Tasks UI: migrated / skipped / failed counters plus capped
 // detail lists.
 type reorganizeSummary struct {
-	DryRun         bool     `json:"dryRun"`
-	Sources        int      `json:"sources"`
-	Migrated       int      `json:"migrated"`
-	Skipped        int      `json:"skipped"`
-	Failed         int      `json:"failed"`
-	SkippedDetails []string `json:"skippedDetails,omitempty"`
-	FailureDetails []string `json:"failureDetails,omitempty"`
+	DryRun         bool             `json:"dryRun"`
+	Sources        int              `json:"sources"`
+	Migrated       int              `json:"migrated"`
+	Repaired       int              `json:"repaired,omitempty"`
+	Skipped        int              `json:"skipped"`
+	Failed         int              `json:"failed"`
+	SkippedDetails []string         `json:"skippedDetails,omitempty"`
+	FailureDetails []string         `json:"failureDetails,omitempty"`
+	Audit          *reorganizeAudit `json:"audit,omitempty"`
+}
+
+// reorganizeAudit is the read-only check that closes a reorganize run
+// (Issue #21). It is left out when the library shows no findings.
+type reorganizeAudit struct {
+	DuplicateEpisodeNumbers int      `json:"duplicateEpisodeNumbers"`
+	MissingEpisodeNumbers   int      `json:"missingEpisodeNumbers"`
+	OrphanNFOs              int      `json:"orphanNfos"`
+	UnreadableNFOs          int      `json:"unreadableNfos"`
+	Details                 []string `json:"details,omitempty"`
 }
 
 const maxSummaryDetails = 20
@@ -101,29 +116,132 @@ func (w *Worker) runReorganize(ctx context.Context, task models.Task) error {
 
 // reorganizeSource migrates one source's downloaded library into its series
 // layout: probe missing metadata → plan at full rank → move video → thumb →
-// nfo → write back state → clean emptied legacy directories.
+// nfo → write back state → remove the sidecars left behind → clean emptied
+// legacy directories → audit the result.
 func (w *Worker) reorganizeSource(ctx context.Context, task models.Task, src models.Source, opts mediaserver.Options, summary *reorganizeSummary) error {
-	all := w.store.ListMediaItemsBySource(src.ID)
+	items := doneOnly(w.store.ListMediaItemsBySource(src.ID))
+	active := len(w.store.ListMediaItemsBySource(src.ID)) - len(items)
 	// Active items (pending/downloading/missing/failed) are never touched;
 	// report them so the summary explains why the counts add up.
-	active := 0
-	for _, it := range all {
-		if it.Status != models.MediaItemStatusDone {
-			active++
-		}
-	}
 	if active > 0 {
 		summary.addSkip(fmt.Sprintf("source %s (%s): %d active item(s) skipped (not in done state)", src.ID, src.Title, active))
 	}
-	items := doneOnly(all)
 	if len(items) == 0 {
 		summary.addSkip(fmt.Sprintf("source %s (%s): no downloaded media", src.ID, src.Title))
 		return nil
 	}
 
-	// Backfill missing upload dates / descriptions. Probes are network calls
-	// performed without holding the store lock; results are persisted so the
-	// same item is never probed twice.
+	// Probes are network calls, so they run before the source lock is taken:
+	// holding the lock for their duration would stall the source's downloads.
+	if err := w.backfillMetadata(ctx, items); err != nil {
+		return err
+	}
+
+	title := w.ensureSeriesTitle(src)
+	seriesName := w.resolveSeriesName(src, title)
+	seriesDir := filepath.Join(w.downloadDir, opts.RootFolder, seriesName)
+
+	// The download pipeline holds this lock from planning until its new
+	// episode is on disk. A reorganize waits for it, so the two never lay out
+	// the same season at once.
+	if err := w.withSourceLock(ctx, src.ID, func() error {
+		return w.reorganizeLocked(ctx, task, src, opts, title, seriesName, summary)
+	}); err != nil {
+		return err
+	}
+
+	// Read-only, and outside the lock: the audit walks the whole series
+	// directory and must not keep a download waiting.
+	w.auditSeries(seriesDir, title, summary)
+	return nil
+}
+
+// withSourceLock runs fn while holding the source's lock, waiting for it if a
+// download of that source holds it.
+func (w *Worker) withSourceLock(ctx context.Context, sourceID string, fn func() error) error {
+	unlock, err := w.lockSourceCtx(ctx, sourceID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
+// reorganizeLocked lays a source's items out in the series layout. The caller
+// holds the source lock.
+func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src models.Source, opts mediaserver.Options, title, seriesName string, summary *reorganizeSummary) error {
+	// Snapshot under the lock: a download may have finished while the
+	// reorganize was waiting for it.
+	items := doneOnly(w.store.ListMediaItemsBySource(src.ID))
+	if len(items) == 0 {
+		return nil
+	}
+
+	// Full-rank plan — identical inputs produce identical paths, which is
+	// what makes repeated reorganize runs idempotent.
+	eps := mediaserver.Plan(opts, w.downloadDir, seriesName, planItems(items), extMap(items))
+	byID := map[string]models.MediaItem{}
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+
+	if !task.DryRun {
+		w.writeSeriesRoot(filepath.Join(w.downloadDir, opts.RootFolder, seriesName), src, title, opts)
+	}
+
+	for _, ep := range eps {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		it, ok := byID[ep.ItemID]
+		if !ok {
+			continue
+		}
+
+		// Live re-check: the item may have started downloading after the
+		// snapshot above. Active items are never touched.
+		live, ok := w.store.GetMediaItem(it.ID)
+		if !ok || live.Status != models.MediaItemStatusDone {
+			summary.addSkip(fmt.Sprintf("%s (%s): item is %s", it.Title, it.ID, liveStatus(live, ok)))
+			continue
+		}
+		if _, err := os.Stat(live.FilePath); err != nil {
+			summary.addSkip(fmt.Sprintf("%s: source file missing (%s)", it.Title, live.FilePath))
+			continue
+		}
+		// Idempotency: already at the planned path. Only its NFO can still
+		// need attention.
+		if live.FilePath == ep.VideoPath {
+			w.repairEpisodeNFO(live, ep, opts, title, task.DryRun, summary)
+			continue
+		}
+		if task.DryRun {
+			summary.Migrated++
+			continue
+		}
+
+		// Collision: a foreign file occupies the planned target.
+		target := ep
+		if _, err := os.Stat(target.VideoPath); err == nil {
+			target = mediaserver.LocalizeEpisode(target, trimExt(target.VideoPath), " ["+it.VideoID+"]")
+			if _, err := os.Stat(target.VideoPath); err == nil {
+				summary.addFail(fmt.Sprintf("%s: target %s already occupied", it.Title, target.VideoPath))
+				continue
+			}
+		}
+		if err := w.migrateEpisode(ctx, live, target, opts, title); err != nil {
+			summary.addFail(fmt.Sprintf("%s (%s): %v", it.Title, it.ID, err))
+			continue
+		}
+		summary.Migrated++
+	}
+	return nil
+}
+
+// backfillMetadata probes items that lack an upload date or a description.
+// Probes are network calls made without holding the source lock; results are
+// persisted so the same item is never probed twice.
+func (w *Worker) backfillMetadata(ctx context.Context, items []models.MediaItem) error {
 	for i := range items {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -155,99 +273,245 @@ func (w *Worker) reorganizeSource(ctx context.Context, task models.Task, src mod
 			}
 		}
 	}
+	return nil
+}
 
-	title := w.ensureSeriesTitle(src)
-	seriesName := w.resolveSeriesName(src, title)
-
-	// Full-rank plan — identical inputs produce identical paths, which is
-	// what makes repeated reorganize runs idempotent.
-	eps := mediaserver.Plan(opts, w.downloadDir, seriesName, planItems(items), extMap(items))
-	byID := map[string]models.MediaItem{}
-	for _, it := range items {
-		byID[it.ID] = it
+// migrateEpisode moves one item into the series layout and, only once the
+// state points at the new location, removes the sidecars left behind.
+func (w *Worker) migrateEpisode(ctx context.Context, live models.MediaItem, target mediaserver.Episode, opts mediaserver.Options, title string) error {
+	fetchThumb := func() error { return mediaserver.FetchVideoThumbnail(ctx, live.VideoID, target.ThumbPath) }
+	if err := mediaserver.FinalizeEpisode(target, live.FilePath, episodeNFO(target, live, title), opts, fetchThumb); err != nil {
+		return err
 	}
 
-	if !task.DryRun {
-		w.writeSeriesRoot(filepath.Join(w.downloadDir, opts.RootFolder, seriesName), src, title, opts)
+	var fileSize int64
+	if fi, err := os.Stat(target.VideoPath); err == nil {
+		fileSize = fi.Size()
+	}
+	// When the state cannot be saved, move the file back so disk and state
+	// agree; otherwise a rerun would see the old path as "missing". The
+	// sidecars written at the new location go back too: left there they
+	// would be metadata without a video, which is what a media server lists
+	// as an extra episode (Issue #21).
+	if err := w.store.UpdateMediaItemStatus(live.ID, models.MediaItemStatusDone, target.VideoPath, "", fileSize); err != nil {
+		w.rollbackEpisode(target, live, live.ID)
+		return err
+	}
+	if err := w.store.UpdateMediaItemLayout(live.ID, layoutFromEpisode(target, live.Title, opts)); err != nil {
+		w.rollbackEpisode(target, live, live.ID)
+		// Restore the status row's path so state stays consistent.
+		_ = w.store.UpdateMediaItemStatus(live.ID, models.MediaItemStatusDone, live.FilePath, "", fileSize)
+		return err
 	}
 
-	for _, ep := range eps {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		it := byID[ep.ItemID]
+	w.dropStaleSidecars(live, target, opts)
 
-		// Live re-check: the item may have started downloading after the
-		// snapshot above. Active items are never touched.
-		live, ok := w.store.GetMediaItem(it.ID)
-		if !ok || live.Status != models.MediaItemStatusDone {
-			summary.addSkip(fmt.Sprintf("%s (%s): item is %s", it.Title, it.ID, liveStatus(live, ok)))
-			continue
-		}
-		// Idempotency: already at the planned path.
-		if live.FilePath == ep.VideoPath {
-			summary.addSkip(fmt.Sprintf("%s: already organized", it.Title))
-			continue
-		}
-		if _, err := os.Stat(live.FilePath); err != nil {
-			summary.addSkip(fmt.Sprintf("%s: source file missing (%s)", it.Title, live.FilePath))
-			continue
-		}
-
-		if task.DryRun {
-			summary.Migrated++
-			continue
-		}
-
-		// Collision: a foreign file occupies the planned target.
-		target := ep
-		if _, err := os.Stat(target.VideoPath); err == nil && target.VideoPath != live.FilePath {
-			ext := trimExt(target.VideoPath)
-			target = mediaserver.LocalizeEpisode(target, ext, " ["+it.VideoID+"]")
-			if _, err := os.Stat(target.VideoPath); err == nil {
-				summary.addFail(fmt.Sprintf("%s: target %s already occupied", it.Title, target.VideoPath))
-				continue
-			}
-		}
-
-		nfo := episodeNFO(target, live, title)
-		fetchThumb := func() error { return mediaserver.FetchVideoThumbnail(ctx, it.VideoID, target.ThumbPath) }
-		if err := mediaserver.FinalizeEpisode(target, live.FilePath, nfo, opts, fetchThumb); err != nil {
-			summary.addFail(fmt.Sprintf("%s (%s): %v", it.Title, it.ID, err))
-			continue
-		}
-
-		// Clean up legacy directories that became empty. Only directories
-		// below the download root are ever touched.
-		if oldDir := filepath.Dir(live.FilePath); oldDir != filepath.Dir(target.VideoPath) {
-			mediaserver.RemoveEmptyDirsUpTo(oldDir, w.downloadDir)
-		}
-
-		var fileSize int64
-		if fi, err := os.Stat(target.VideoPath); err == nil {
-			fileSize = fi.Size()
-		}
-		if err := w.store.UpdateMediaItemStatus(live.ID, models.MediaItemStatusDone, target.VideoPath, "", fileSize); err != nil {
-			// State save failed — move the file back so disk and state agree;
-			// otherwise a rerun would see the old path as "missing".
-			if rbErr := mediaserver.MoveFile(target.VideoPath, live.FilePath); rbErr != nil {
-				log.Printf("worker: reorganize rollback %s: %v", live.ID, rbErr)
-			}
-			summary.addFail(fmt.Sprintf("%s: %v", it.Title, err))
-			continue
-		}
-		if err := w.store.UpdateMediaItemLayout(live.ID, layoutFromEpisode(target, live.Title, opts)); err != nil {
-			if rbErr := mediaserver.MoveFile(target.VideoPath, live.FilePath); rbErr != nil {
-				log.Printf("worker: reorganize rollback %s: %v", live.ID, rbErr)
-			}
-			// Restore the status row's path so state stays consistent.
-			_ = w.store.UpdateMediaItemStatus(live.ID, models.MediaItemStatusDone, live.FilePath, "", fileSize)
-			summary.addFail(fmt.Sprintf("%s: %v", it.Title, err))
-			continue
-		}
-		summary.Migrated++
+	// Clean up legacy directories that became empty. Only directories below
+	// the download root are ever touched.
+	if oldDir := filepath.Dir(live.FilePath); oldDir != filepath.Dir(target.VideoPath) {
+		mediaserver.RemoveEmptyDirsUpTo(oldDir, w.downloadDir)
 	}
 	return nil
+}
+
+// rollbackEpisode undoes a move whose state could not be saved: the video
+// goes back to where it came from, and the sidecars written at the new
+// location are removed so no metadata is left without a video.
+func (w *Worker) rollbackEpisode(target mediaserver.Episode, live models.MediaItem, itemID string) {
+	if err := mediaserver.MoveFile(target.VideoPath, live.FilePath); err != nil {
+		log.Printf("worker: reorganize rollback %s: %v", itemID, err)
+	}
+	for _, path := range []string{target.NFOPath, target.ThumbPath} {
+		if path == "" || samePath(path, live.NFOPath) || samePath(path, live.ThumbnailPath) {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("worker: reorganize rollback %s: %v", itemID, err)
+		}
+	}
+}
+
+// repairEpisodeNFO serves an item that already sits at its planned path. Its
+// episode NFO may be missing, or may have been rewritten by a media server for
+// an entry that had no episode number. Either leaves the episode unnumbered,
+// and a media server merges it with others (Issue #21), so the NFO is written
+// again. The video is never touched, and an NFO that still carries a usable
+// number is left as it is.
+func (w *Worker) repairEpisodeNFO(live models.MediaItem, ep mediaserver.Episode, opts mediaserver.Options, title string, dryRun bool, summary *reorganizeSummary) {
+	usable := samePath(live.NFOPath, ep.NFOPath)
+	if usable {
+		_, _, ok, err := mediaserver.ReadEpisodeNumbers(ep.NFOPath)
+		usable = err == nil && ok
+	}
+	if !opts.WriteNFO || dryRun || usable {
+		summary.addSkip(fmt.Sprintf("%s: already organized", live.Title))
+		return
+	}
+	if err := mediaserver.WriteEpisodeNFO(ep.NFOPath, episodeNFO(ep, live, title)); err != nil {
+		summary.addFail(fmt.Sprintf("%s (%s): rewrite episode nfo: %v", live.Title, live.ID, err))
+		return
+	}
+	// The NFO was written for the planned numbers, so the state must carry
+	// the same ones: a file name without an episode number would otherwise
+	// leave the state and the NFO disagreeing.
+	layout := models.MediaLayout{
+		FilePath: live.FilePath, ThumbnailPath: live.ThumbnailPath, NFOPath: ep.NFOPath,
+		SeasonKey: ep.SeasonKey, SeasonNumber: ep.SeasonNumber,
+		EpisodeNumber: ep.EpisodeNumber, EpisodeTitle: live.EpisodeTitle,
+	}
+	if err := w.store.UpdateMediaItemLayout(live.ID, layout); err != nil {
+		summary.addFail(fmt.Sprintf("%s (%s): %v", live.Title, live.ID, err))
+		return
+	}
+	w.dropStaleSidecars(live, ep, opts)
+	summary.Repaired++
+}
+
+// dropStaleSidecars deals with the sidecars ytvault recorded for an item
+// before it moved to target.
+//
+// The old NFO carries the old episode number. When the episode keeps that
+// number the NFO is moved along, so the metadata is not lost. When the number
+// changed it cannot stay: two NFOs claiming the same (season, episode) is
+// what makes a media server merge two videos into one episode (Issue #21).
+// A replacement written at the new path makes the old file redundant.
+//
+// A thumbnail carries no number, so it is moved along whenever no new one was
+// written.
+func (w *Worker) dropStaleSidecars(before models.MediaItem, target mediaserver.Episode, opts mediaserver.Options) {
+	w.relocateNFO(before, target, opts)
+	w.relocateThumbnail(before, target, opts)
+}
+
+// relocateNFO moves or removes the NFO recorded for an item before it moved.
+func (w *Worker) relocateNFO(before models.MediaItem, target mediaserver.Episode, opts mediaserver.Options) {
+	if before.NFOPath == "" || samePath(before.NFOPath, target.NFOPath) {
+		return
+	}
+	if !w.withinDownloadDir(before.NFOPath) {
+		return
+	}
+	if _, err := os.Stat(before.NFOPath); err != nil {
+		return
+	}
+	if _, err := os.Stat(target.NFOPath); err == nil {
+		// A new NFO is already there; the old one is redundant.
+		w.removeStaleFile(before.NFOPath, target.NFOPath, ".nfo")
+		return
+	}
+	season, episode, ok, err := mediaserver.ReadEpisodeNumbers(before.NFOPath)
+	if err != nil || !ok {
+		log.Printf("worker: could not read the episode number of %s: %v", before.NFOPath, err)
+		w.removeStaleFile(before.NFOPath, target.NFOPath, ".nfo")
+		return
+	}
+	if season != target.SeasonNumber || episode != target.EpisodeNumber {
+		// The number changed: keeping the file would make two episodes claim
+		// the same (season, episode).
+		w.removeStaleFile(before.NFOPath, target.NFOPath, ".nfo")
+		return
+	}
+	if err := mediaserver.MoveFileNoReplace(before.NFOPath, target.NFOPath); err != nil {
+		log.Printf("worker: could not move %s: %v", before.NFOPath, err)
+	}
+}
+
+// relocateThumbnail moves or removes the thumbnail recorded for an item
+// before it moved.
+func (w *Worker) relocateThumbnail(before models.MediaItem, target mediaserver.Episode, opts mediaserver.Options) {
+	if before.ThumbnailPath == "" || samePath(before.ThumbnailPath, target.ThumbPath) {
+		return
+	}
+	if !w.withinDownloadDir(before.ThumbnailPath) {
+		return
+	}
+	if _, err := os.Stat(before.ThumbnailPath); err != nil {
+		return
+	}
+	if _, err := os.Stat(target.ThumbPath); err == nil {
+		w.removeStaleFile(before.ThumbnailPath, target.ThumbPath, "-thumb.jpg")
+		return
+	}
+	if err := mediaserver.MoveFileNoReplace(before.ThumbnailPath, target.ThumbPath); err != nil {
+		log.Printf("worker: could not move %s: %v", before.ThumbnailPath, err)
+	}
+}
+
+// removeStaleFile deletes old, a sidecar ytvault recorded before the item
+// moved, once the item lives elsewhere. A recorded path is removed only when
+// it has the sidecar's suffix and really lies inside the download directory,
+// so a video, or a file ytvault never wrote, is never touched (Issue #21).
+//
+// The check resolves symbolic links: a season directory that is a link to
+// somewhere else would otherwise let the check pass while the deletion lands
+// outside the download directory.
+func (w *Worker) removeStaleFile(old, current, suffix string) {
+	if old == "" || !strings.HasSuffix(old, suffix) || samePath(old, current) {
+		return
+	}
+	if !w.withinDownloadDir(old) {
+		return
+	}
+	if err := os.Remove(old); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("worker: could not remove stale sidecar %s: %v", old, err)
+	}
+}
+
+// withinDownloadDir reports whether path really lies inside the download
+// directory. Both sides are resolved first, so a symbolic link cannot lead
+// the check somewhere else than the deletion.
+func (w *Worker) withinDownloadDir(path string) bool {
+	root, err := filepath.EvalSymlinks(w.downloadDir)
+	if err != nil {
+		return false
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		// The file itself is gone or unreadable: there is nothing to delete.
+		return false
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return false
+	}
+	return true
+}
+
+// auditSeries adds the read-only audit of one series directory to the summary.
+// It reports metadata a media server would misread; nothing on disk changes.
+func (w *Worker) auditSeries(dir, name string, summary *reorganizeSummary) {
+	report, err := mediaserver.AuditSeriesDir(dir)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("worker: reorganize audit %s: %v", dir, err)
+		}
+		return
+	}
+	a := summary.Audit
+	if a == nil {
+		a = &reorganizeAudit{}
+	}
+	a.DuplicateEpisodeNumbers += len(report.Duplicates)
+	a.MissingEpisodeNumbers += len(report.MissingNumbers)
+	a.OrphanNFOs += len(report.Orphans)
+	a.UnreadableNFOs += len(report.Unreadable)
+	if a.DuplicateEpisodeNumbers+a.MissingEpisodeNumbers+a.OrphanNFOs+a.UnreadableNFOs == 0 {
+		return
+	}
+	for _, group := range [][]string{report.Duplicates, report.MissingNumbers, report.Orphans, report.Unreadable} {
+		for _, finding := range group {
+			if len(a.Details) < maxSummaryDetails {
+				a.Details = append(a.Details, name+": "+finding)
+			}
+		}
+	}
+	summary.Audit = a
+}
+
+// samePath reports whether two paths name the same file. Two empty paths are
+// not "the same": there is no file.
+func samePath(a, b string) bool {
+	return a != "" && filepath.Clean(a) == filepath.Clean(b)
 }
 
 func liveStatus(item models.MediaItem, ok bool) string {

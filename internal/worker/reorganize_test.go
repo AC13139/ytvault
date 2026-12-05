@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -304,8 +306,295 @@ func testSeriesOpts() mediaserver.Options {
 	}
 }
 
+// TestReorganizeRemovesStaleSidecars (Issue #21): the NFO and thumbnail
+// recorded for an item must not outlive its move. Left behind, they are
+// orphan metadata a media server still lists as episodes. Files ytvault never
+// recorded are left alone.
+func TestReorganizeRemovesStaleSidecars(t *testing.T) {
+	w, s, downloadDir, items := setupSeriesWorker(t, 2)
+	if summary := runReorganizeNow(t, w, items[0].SourceID, false); summary.Migrated != 2 {
+		t.Fatalf("first run migrated %d", summary.Migrated)
+	}
+	oldDir := filepath.Join(downloadDir, "Series", "My Show", "Season 2026")
+
+	// A thumbnail ytvault recorded in the state.
+	first, _ := s.GetMediaItem(items[0].ID)
+	thumb := strings.TrimSuffix(first.FilePath, filepath.Ext(first.FilePath)) + "-thumb.jpg"
+	writeFileW(t, thumb, "thumb")
+	layout := models.MediaLayout{
+		FilePath: first.FilePath, ThumbnailPath: thumb, NFOPath: first.NFOPath,
+		SeasonKey: first.SeasonKey, SeasonNumber: first.SeasonNumber,
+		EpisodeNumber: first.EpisodeNumber, EpisodeTitle: first.EpisodeTitle,
+	}
+	if err := s.UpdateMediaItemLayout(items[0].ID, layout); err != nil {
+		t.Fatal(err)
+	}
+	// A file the user placed next to the videos is not ytvault's to remove.
+	writeFileW(t, filepath.Join(oldDir, "notes.txt"), "keep")
+
+	// A finer season granularity moves every item into new directories.
+	cfg := s.GetConfig()
+	cfg.Series.SeasonGranularity = mediaserver.GranularityMonth
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	summary := runReorganizeNow(t, w, items[0].SourceID, false)
+	if summary.Migrated != 2 || summary.Failed != 0 {
+		t.Fatalf("second run: %+v", summary)
+	}
+
+	if names := listFilesWithSuffix(t, oldDir, ""); len(names) != 1 || names[0] != "notes.txt" {
+		t.Errorf("files left in the old season dir: %v, want only notes.txt", names)
+	}
+	if summary.Audit != nil {
+		t.Errorf("audit reported findings on a clean layout: %+v", summary.Audit)
+	}
+}
+
+// TestReorganizeRepairsEpisodeNFO (Issue #21): an item already at its planned
+// path gets its episode NFO back when the file is gone, or was rewritten by a
+// media server without an episode number. The video is not touched.
+func TestReorganizeRepairsEpisodeNFO(t *testing.T) {
+	w, s, _, items := setupSeriesWorker(t, 2)
+	runReorganizeNow(t, w, items[0].SourceID, false)
+
+	missing, _ := s.GetMediaItem(items[0].ID)
+	if err := os.Remove(missing.NFOPath); err != nil {
+		t.Fatal(err)
+	}
+	clobbered, _ := s.GetMediaItem(items[1].ID)
+	rewritten := "<episodedetails><title>T</title><plot>P</plot><year>2026</year></episodedetails>"
+	if err := os.WriteFile(clobbered.NFOPath, []byte(rewritten), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A preview repairs nothing.
+	if preview := runReorganizeNow(t, w, items[0].SourceID, true); preview.Migrated != 0 {
+		t.Fatalf("preview reported moves: %+v", preview)
+	}
+	if _, err := os.Stat(missing.NFOPath); !os.IsNotExist(err) {
+		t.Fatalf("preview wrote an NFO: %v", err)
+	}
+
+	summary := runReorganizeNow(t, w, items[0].SourceID, false)
+	if summary.Migrated != 0 || summary.Repaired != 2 || summary.Failed != 0 {
+		t.Fatalf("summary: %+v", summary)
+	}
+	for _, before := range []models.MediaItem{missing, clobbered} {
+		got, _ := s.GetMediaItem(before.ID)
+		if got.FilePath != before.FilePath {
+			t.Errorf("video moved during repair: %s → %s", before.FilePath, got.FilePath)
+		}
+		season, episode, ok, err := mediaserver.ReadEpisodeNumbers(got.NFOPath)
+		if err != nil || !ok || season != got.SeasonNumber || episode != got.EpisodeNumber {
+			t.Errorf("item %s: nfo numbers %d/%d ok=%v err=%v, want %d/%d",
+				before.VideoID, season, episode, ok, err, got.SeasonNumber, got.EpisodeNumber)
+		}
+	}
+}
+
+// TestReorganizeDoesNotOrphanMissingVideo: when the video is gone from the
+// path the state records (renamed by hand), reorganize must not write an NFO
+// next to a file that does not exist.
+func TestReorganizeDoesNotOrphanMissingVideo(t *testing.T) {
+	w, s, _, items := setupSeriesWorker(t, 1)
+	runReorganizeNow(t, w, items[0].SourceID, false)
+	it, _ := s.GetMediaItem(items[0].ID)
+	if err := os.Remove(it.NFOPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(it.FilePath, it.FilePath+".moved"); err != nil {
+		t.Fatal(err)
+	}
+
+	summary := runReorganizeNow(t, w, items[0].SourceID, false)
+	if summary.Migrated != 0 || summary.Repaired != 0 || summary.Failed != 0 {
+		t.Fatalf("summary: %+v", summary)
+	}
+	if _, err := os.Stat(it.NFOPath); !os.IsNotExist(err) {
+		t.Errorf("NFO written next to a missing video: %v", err)
+	}
+}
+
+// TestReorganizeAudit: every run ends with a read-only audit of the series
+// directory. Findings are reported in the task result; no file is touched.
+func TestReorganizeAudit(t *testing.T) {
+	w, _, downloadDir, items := setupSeriesWorker(t, 1)
+	if first := runReorganizeNow(t, w, items[0].SourceID, false); first.Audit != nil {
+		t.Fatalf("clean library reported findings: %+v", first.Audit)
+	}
+	season := filepath.Join(downloadDir, "Series", "My Show", "Season 2026")
+	orphan := filepath.Join(season, "ghost.nfo")
+	writeFileW(t, orphan, "<episodedetails><title>Ghost</title><season>2026</season><episode>2026030201</episode></episodedetails>")
+
+	// The orphan reuses the real episode's number: one duplicate, one orphan.
+	summary := runReorganizeNow(t, w, items[0].SourceID, false)
+	if summary.Audit == nil {
+		t.Fatal("audit missing from the summary")
+	}
+	if a := summary.Audit; a.OrphanNFOs != 1 || a.DuplicateEpisodeNumbers != 1 || a.MissingEpisodeNumbers != 0 || len(a.Details) != 2 {
+		t.Errorf("audit = %+v", *a)
+	}
+	if _, err := os.Stat(orphan); err != nil {
+		t.Errorf("audit must not touch files: %v", err)
+	}
+	if preview := runReorganizeNow(t, w, items[0].SourceID, true); preview.Audit == nil || preview.Audit.OrphanNFOs != 1 {
+		t.Errorf("preview audit = %+v", preview.Audit)
+	}
+}
+
+// TestReorganizeWaitsForSourceLock: a reorganize must not lay out a source
+// while a download of the same source holds its lock, or the two race on the
+// same season.
+func TestReorganizeWaitsForSourceLock(t *testing.T) {
+	w, s, _, items := setupSeriesWorker(t, 1)
+	src, ok := s.GetSource(items[0].SourceID)
+	if !ok {
+		t.Fatal("source lost")
+	}
+	unlock := w.lockSource(src.ID)
+
+	summary := &reorganizeSummary{}
+	done := make(chan error, 1)
+	go func() {
+		task := models.Task{ID: "t-wait", Type: "reorganize", EntityID: src.ID}
+		done <- w.reorganizeSource(context.Background(), task, src, w.seriesOptions(src), summary)
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("reorganize ran while the source lock was held: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("reorganize: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reorganize did not resume once the lock was released")
+	}
+	if summary.Migrated != 1 {
+		t.Errorf("migrated = %d, want 1", summary.Migrated)
+	}
+}
+
+// TestReorganizeWaitIsCancellable: waiting for that lock must honour cancel.
+func TestReorganizeWaitIsCancellable(t *testing.T) {
+	w, s, _, items := setupSeriesWorker(t, 1)
+	src, _ := s.GetSource(items[0].SourceID)
+	unlock := w.lockSource(src.ID)
+	defer unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	summary := &reorganizeSummary{}
+	task := models.Task{ID: "t-cancel", Type: "reorganize", EntityID: src.ID}
+	err := w.reorganizeSource(ctx, task, src, w.seriesOptions(src), summary)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+	if summary.Migrated != 0 {
+		t.Errorf("migrated = %d while the source lock was held", summary.Migrated)
+	}
+}
+
+// TestReorganizeRollsBackSidecarsWhenStateFails: when the state cannot be
+// saved, the video goes back and the NFO written at the new location goes
+// with it. Left behind, that NFO is metadata without a video — the extra
+// episode a media server lists (Issue #21).
+func TestReorganizeRollsBackSidecarsWhenStateFails(t *testing.T) {
+	w, s, downloadDir, items := setupSeriesWorker(t, 1)
+	summary := &reorganizeSummary{}
+	src, ok := s.GetSource(items[0].SourceID)
+	if !ok {
+		t.Fatal("source lost")
+	}
+	opts := w.seriesOptions(src)
+
+	// Plan the layout, then make the state file unwritable before the move.
+	eps := mediaserver.Plan(opts, downloadDir, "My Show", planItems(doneOnly(s.ListMediaItemsBySource(src.ID))), extMap(doneOnly(s.ListMediaItemsBySource(src.ID))))
+	if len(eps) != 1 {
+		t.Fatalf("planned %d episodes, want 1", len(eps))
+	}
+	statePath := filepath.Join(filepath.Dir(mustStatePath(t, s)), "state.json")
+	if err := os.Chmod(filepath.Dir(statePath), 0o500); err != nil {
+		t.Skipf("cannot make the state dir read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(statePath), 0o700) })
+
+	live, _ := s.GetMediaItem(items[0].ID)
+	err := w.migrateEpisode(context.Background(), live, eps[0], opts, "My Show")
+	if err == nil {
+		t.Fatal("expected the state write to fail")
+	}
+	if _, err := os.Stat(eps[0].NFOPath); !os.IsNotExist(err) {
+		t.Errorf("the NFO was left at the new location: %v", err)
+	}
+	if _, err := os.Stat(live.FilePath); err != nil {
+		t.Errorf("the video was not moved back: %v", err)
+	}
+	_ = summary
+}
+
+// mustStatePath returns the path of the store's state file.
+func mustStatePath(t *testing.T, s *store.Store) string {
+	t.Helper()
+	return s.StatePath()
+}
+
 func hasPrefix(s, p string) bool {
 	return len(s) >= len(p) && s[:len(p)] == p
+}
+
+// TestRemoveStaleFileWithSymlinkedParent: a season directory that is a
+// symbolic link to somewhere else must not let the deletion reach outside
+// the download directory. The path check has to resolve links, not just
+// compare strings (Issue #21).
+func TestRemoveStaleFileWithSymlinkedParent(t *testing.T) {
+	downloadDir := t.TempDir()
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim.nfo")
+	writeFileW(t, victim, "important")
+
+	linked := filepath.Join(downloadDir, "Season 2026")
+	if err := os.Symlink(outside, linked); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	w := New(nil, downloadDir)
+	w.removeStaleFile(filepath.Join(linked, "victim.nfo"), filepath.Join(downloadDir, "elsewhere.nfo"), ".nfo")
+
+	if _, err := os.Stat(victim); err != nil {
+		t.Errorf("file outside the download dir was deleted: %v", err)
+	}
+}
+
+// TestRemoveStaleFileKeepsFilesInsideDownloadDir: the ordinary case still
+// removes the stale sidecar.
+func TestRemoveStaleFileKeepsFilesInsideDownloadDir(t *testing.T) {
+	downloadDir := t.TempDir()
+	stale := filepath.Join(downloadDir, "Season 2026", "old.nfo")
+	writeFileW(t, stale, "stale")
+	video := filepath.Join(downloadDir, "Season 2026", "old.mp4")
+	writeFileW(t, video, "video")
+
+	w := New(nil, downloadDir)
+	w.removeStaleFile(stale, filepath.Join(downloadDir, "Season 2026", "new.nfo"), ".nfo")
+
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("stale sidecar not removed: %v", err)
+	}
+	if _, err := os.Stat(video); err != nil {
+		t.Errorf("the video was removed: %v", err)
+	}
+	// A video is never a sidecar, whatever the state says.
+	other := filepath.Join(downloadDir, "Season 2026", "other.mp4")
+	writeFileW(t, other, "video")
+	w.removeStaleFile(other, filepath.Join(downloadDir, "Season 2026", "new.nfo"), ".nfo")
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("a file without the sidecar suffix was removed: %v", err)
+	}
 }
 
 func jsonUnmarshal(data []byte, v any) error {
