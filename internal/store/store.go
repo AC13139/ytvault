@@ -123,7 +123,9 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	// 0600: the state file lists every source, media path and task, so it
+	// is only readable by the user running YtVault.
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, s.path)
@@ -1046,21 +1048,26 @@ func (s *Store) HealthSummary() map[string]map[string]int {
 
 const DefaultVideoFormat = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
 
+// MaxConcurrentLimit caps how many yt-dlp processes may run at once. Each
+// one buffers a whole video in memory before merging, so an unbounded
+// value would exhaust the host.
+const MaxConcurrentLimit = 8
+
 // Folder naming presets (yt-dlp output template fragments)
 var FolderPresets = map[string]string{
-	"channel":           "%(uploader,channel,id)s",
-	"date":              "%(upload_date>%Y-%m-%d)s",
-	"channel_year":      "%(uploader,channel,id)s/%(upload_date>%Y)s",
-	"channel_month":     "%(uploader,channel,id)s/%(upload_date>%Y-%m)s",
-	"channel_day":       "%(uploader,channel,id)s/%(upload_date>%Y-%m-%d)s",
-	"playlist":          "%(playlist_title,uploader,channel,id)s",
+	"channel":       "%(uploader,channel,id)s",
+	"date":          "%(upload_date>%Y-%m-%d)s",
+	"channel_year":  "%(uploader,channel,id)s/%(upload_date>%Y)s",
+	"channel_month": "%(uploader,channel,id)s/%(upload_date>%Y-%m)s",
+	"channel_day":   "%(uploader,channel,id)s/%(upload_date>%Y-%m-%d)s",
+	"playlist":      "%(playlist_title,uploader,channel,id)s",
 }
 
 // File naming presets
 var FilePresets = map[string]string{
-	"date_title":     "%(upload_date>%Y-%m-%d)s %(title)s [%(id)s].%(ext)s",
-	"title":          "%(title)s [%(id)s].%(ext)s",
-	"index_title":    "%(playlist_index)03d %(title)s [%(id)s].%(ext)s",
+	"date_title":  "%(upload_date>%Y-%m-%d)s %(title)s [%(id)s].%(ext)s",
+	"title":       "%(title)s [%(id)s].%(ext)s",
+	"index_title": "%(playlist_index)03d %(title)s [%(id)s].%(ext)s",
 }
 
 // Playlist override presets — when source is a playlist, these can override the main config
@@ -1101,7 +1108,7 @@ func (s *Store) GetConfig() models.Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.state.Config == nil {
-		return models.Config{
+		c := models.Config{
 			FolderFormat:           "channel",
 			FileFormat:             "date_title",
 			PlaylistFolderOverride: true,
@@ -1111,6 +1118,8 @@ func (s *Store) GetConfig() models.Config {
 			VideoFormat:            DefaultVideoFormat,
 			MaxConcurrent:          1,
 		}
+		c.Series = defaultSeriesSettings()
+		return c
 	}
 	c := *s.state.Config
 	if c.FolderFormat == "" {
@@ -1127,7 +1136,47 @@ func (s *Store) GetConfig() models.Config {
 	if c.MaxConcurrent < 1 {
 		c.MaxConcurrent = 1
 	}
+	if c.MaxConcurrent > MaxConcurrentLimit {
+		c.MaxConcurrent = MaxConcurrentLimit
+	}
+	c.Series = applySeriesDefaults(c.Series)
 	return c
+}
+
+// defaultSeriesSettings returns the series defaults for a fresh config:
+// disabled, but every field pre-filled so enabling needs a single toggle.
+func defaultSeriesSettings() *models.SeriesSettings {
+	return &models.SeriesSettings{
+		Enabled:           false,
+		SeasonGranularity: "year",
+		EpisodeNumbering:  "date",
+		RootFolder:        "Series",
+		WriteNFO:          true,
+		WriteThumbnails:   true,
+		EpisodeFileFormat: models.DefaultEpisodeFileFormat,
+	}
+}
+
+// applySeriesDefaults defensively fills empty fields of a saved series
+// config. Saved booleans are preserved as-is (explicit user choices).
+func applySeriesDefaults(s *models.SeriesSettings) *models.SeriesSettings {
+	if s == nil {
+		s = &models.SeriesSettings{}
+	}
+	cp := *s
+	if cp.SeasonGranularity == "" {
+		cp.SeasonGranularity = "year"
+	}
+	if cp.EpisodeNumbering == "" {
+		cp.EpisodeNumbering = "date"
+	}
+	if cp.RootFolder == "" {
+		cp.RootFolder = "Series"
+	}
+	if cp.EpisodeFileFormat == "" {
+		cp.EpisodeFileFormat = models.DefaultEpisodeFileFormat
+	}
+	return &cp
 }
 
 func (s *Store) UpdateConfig(cfg models.Config) error {

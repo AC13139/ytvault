@@ -1,0 +1,313 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"ytvault/internal/mediaserver"
+	"ytvault/internal/models"
+	"ytvault/internal/store"
+)
+
+// setupSeriesWorker builds a store with a collection source holding done
+// media items backed by real files, and a worker over a temp download dir.
+// All items carry upload dates AND descriptions so no yt-dlp probe (network)
+// is ever triggered.
+func setupSeriesWorker(t *testing.T, nItems int) (*Worker, *store.Store, string, []models.MediaItem) {
+	t.Helper()
+	downloadDir := t.TempDir()
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.UpdateConfig(models.Config{Series: &models.SeriesSettings{
+		Enabled:           true,
+		SeasonGranularity: "year",
+		EpisodeNumbering:  "date",
+		RootFolder:        "Series",
+		WriteNFO:          true,
+		WriteThumbnails:   false, // no network in tests
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := s.CreateCollection("My Show")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var items []models.MediaItem
+	dates := []time.Time{
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC), // same day → seq 2
+		time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC),
+	}
+	for i := 0; i < nItems; i++ {
+		legacyDir := filepath.Join(downloadDir, "legacy-chan")
+		oldPath := filepath.Join(legacyDir, "old"+itoaW(i)+".mp4")
+		if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(oldPath, []byte("video"+itoaW(i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var date *time.Time
+		if i < len(dates) {
+			d := dates[i]
+			date = &d
+		}
+		item, _, err := s.AddVideoToCollection(src.ID, "vid"+itoaW(i), "Episode "+itoaW(i), "https://www.youtube.com/watch?v=vid"+itoaW(i), "Chan", 60, date, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpdateMediaItemStatus(item.ID, models.MediaItemStatusDone, oldPath, "", 100); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpdateMediaItemMeta(item.ID, nil, "Plot "+itoaW(i)); err != nil {
+			t.Fatal(err)
+		}
+		// Re-fetch so the snapshot carries status/filePath.
+		fresh, ok := s.GetMediaItem(item.ID)
+		if !ok {
+			t.Fatal("item lost after setup")
+		}
+		items = append(items, fresh)
+	}
+	return New(s, downloadDir), s, downloadDir, items
+}
+
+func itoaW(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b []byte
+	for i > 0 {
+		b = append([]byte{byte('0' + i%10)}, b...)
+		i /= 10
+	}
+	return string(b)
+}
+
+func runReorganizeNow(t *testing.T, w *Worker, sourceID string, dryRun bool) *reorganizeSummary {
+	t.Helper()
+	task, err := w.store.CreateReorganizeTask(sourceID, dryRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.runReorganize(context.Background(), task); err != nil {
+		t.Fatalf("runReorganize: %v", err)
+	}
+	// runReorganize is the orchestrator body; execute() owns the task
+	// lifecycle. Mirror its success path so dedup logic sees a finished task.
+	if err := w.store.SucceedTask(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := w.store.GetTask(task.ID)
+	var s reorganizeSummary
+	if err := jsonUnmarshal([]byte(got.Result), &s); err != nil {
+		t.Fatalf("task result not valid JSON: %v (%q)", err, got.Result)
+	}
+	return &s
+}
+
+// TestReorganizeMigration: files move into the series layout, state is
+// written back, legacy dirs are cleaned, and tvshow.nfo exists.
+func TestReorganizeMigration(t *testing.T) {
+	w, s, downloadDir, items := setupSeriesWorker(t, 3)
+	summary := runReorganizeNow(t, w, items[0].SourceID, false)
+
+	if summary.Migrated != 3 || summary.Failed != 0 {
+		t.Fatalf("summary wrong: %+v", summary)
+	}
+
+	for i, orig := range items {
+		got, ok := s.GetMediaItem(orig.ID)
+		if !ok {
+			t.Fatal("item lost")
+		}
+		if got.Status != models.MediaItemStatusDone {
+			t.Errorf("item %d status = %s", i, got.Status)
+		}
+		if !filepath.IsAbs(got.FilePath) || !hasPrefix(got.FilePath, filepath.Join(downloadDir, "Series")) {
+			t.Errorf("item %d not under Series root: %s", i, got.FilePath)
+		}
+		if dir := filepath.Base(filepath.Dir(got.FilePath)); dir != "Season 2026" {
+			t.Errorf("item %d season dir = %q", i, dir)
+		}
+		if got.SeasonKey != "2026" || got.SeasonNumber != 2026 {
+			t.Errorf("item %d season fields: %q/%d", i, got.SeasonKey, got.SeasonNumber)
+		}
+		if got.NFOPath == "" {
+			t.Errorf("item %d nfo path empty", i)
+		}
+		if _, err := os.Stat(got.FilePath); err != nil {
+			t.Errorf("item %d file missing: %v", i, err)
+		}
+		if _, err := os.Stat(got.NFOPath); err != nil {
+			t.Errorf("item %d nfo missing: %v", i, err)
+		}
+		// Same-day items must not share an episode number (D1).
+		_ = i
+	}
+	g1, _ := s.GetMediaItem(items[0].ID)
+	g2, _ := s.GetMediaItem(items[1].ID)
+	if g1.EpisodeNumber == g2.EpisodeNumber {
+		t.Errorf("same-day collision: %d", g1.EpisodeNumber)
+	}
+	if g1.EpisodeNumber != 2026030201 || g2.EpisodeNumber != 2026030202 {
+		t.Errorf("date codes wrong: %d / %d", g1.EpisodeNumber, g2.EpisodeNumber)
+	}
+
+	// tvshow.nfo written at the series root; legacy dir cleaned up.
+	tvshow := filepath.Join(downloadDir, "Series", "My Show", "tvshow.nfo")
+	if _, err := os.Stat(tvshow); err != nil {
+		t.Errorf("tvshow.nfo missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(downloadDir, "legacy-chan")); !os.IsNotExist(err) {
+		t.Errorf("legacy dir not removed: %v", err)
+	}
+}
+
+// TestReorganizeIdempotent: a second run skips everything already organized.
+func TestReorganizeIdempotent(t *testing.T) {
+	w, s, _, items := setupSeriesWorker(t, 2)
+	first := runReorganizeNow(t, w, items[0].SourceID, false)
+	if first.Migrated != 2 {
+		t.Fatalf("first run migrated %d", first.Migrated)
+	}
+	paths := map[string]string{}
+	for _, it := range items {
+		got, _ := s.GetMediaItem(it.ID)
+		paths[it.ID] = got.FilePath
+	}
+	second := runReorganizeNow(t, w, items[0].SourceID, false)
+	if second.Migrated != 0 || second.Skipped != 2 {
+		t.Fatalf("second run not idempotent: migrated=%d skipped=%d", second.Migrated, second.Skipped)
+	}
+	for _, it := range items {
+		got, _ := s.GetMediaItem(it.ID)
+		if got.FilePath != paths[it.ID] {
+			t.Errorf("file path changed on rerun: %s → %s", paths[it.ID], got.FilePath)
+		}
+	}
+}
+
+// TestReorganizeDryRun: preview touches no files and reports the move count.
+func TestReorganizeDryRun(t *testing.T) {
+	w, s, downloadDir, items := setupSeriesWorker(t, 1)
+	summary := runReorganizeNow(t, w, items[0].SourceID, true)
+	if summary.DryRun != true || summary.Migrated != 1 {
+		t.Fatalf("dry run summary wrong: %+v", summary)
+	}
+	got, _ := s.GetMediaItem(items[0].ID)
+	if !hasPrefix(got.FilePath, filepath.Join(downloadDir, "legacy-chan")) {
+		t.Errorf("dry run moved the file: %s", got.FilePath)
+	}
+	if _, err := os.Stat(filepath.Join(downloadDir, "Series")); !os.IsNotExist(err) {
+		t.Error("dry run created the Series tree")
+	}
+}
+
+// TestReorganizeSkipsActiveAndMissing: downloading items and items whose file
+// vanished are skipped, never migrated.
+func TestReorganizeSkipsActiveAndMissing(t *testing.T) {
+	w, s, _, items := setupSeriesWorker(t, 2)
+	// Item 0: file deleted from disk after download.
+	if err := os.Remove(items[0].FilePath); err != nil {
+		t.Fatal(err)
+	}
+	// Item 1: active download in progress.
+	if err := s.UpdateMediaItemStatus(items[1].ID, models.MediaItemStatusDownloading, "", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	summary := runReorganizeNow(t, w, items[0].SourceID, false)
+	if summary.Migrated != 0 {
+		t.Fatalf("nothing should have migrated: %+v", summary)
+	}
+	if summary.Skipped != 2 {
+		t.Fatalf("expected 2 skips, got %d: %+v", summary.Skipped, summary)
+	}
+}
+
+// TestReorganizeDisabledFails: a scoped task for a source without series
+// enabled fails with a clear message.
+func TestReorganizeDisabledFails(t *testing.T) {
+	w, s, _, items := setupSeriesWorker(t, 1)
+	// Disable globally AND ensure no per-source override.
+	cfg := s.GetConfig()
+	cfg.Series.Enabled = false
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateReorganizeTask(items[0].SourceID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the full execute() path so failure marking matches production.
+	w.execute(context.Background(), task)
+	got, _ := s.GetTask(task.ID)
+	if got.Status != models.TaskStatusFailed {
+		t.Errorf("task status = %s", got.Status)
+	}
+	if got.ErrorMessage == "" {
+		t.Error("failure message missing")
+	}
+}
+
+// TestBuildSeriesPlanInput guards the CRITICAL regression fix: the freshly
+// downloading item (status "downloading") must be part of the plan input,
+// otherwise the plan lookup fails and every series download errors out.
+func TestBuildSeriesPlanInput(t *testing.T) {
+	siblings := []models.MediaItem{
+		{ID: "m1", Status: models.MediaItemStatusDone},
+		{ID: "m2", Status: models.MediaItemStatusDone},
+	}
+	current := models.MediaItem{ID: "m3", Status: models.MediaItemStatusDownloading}
+
+	got := buildSeriesPlanInput(siblings, current)
+	if len(got) != 3 || got[2].ID != "m3" {
+		t.Fatalf("current item missing from plan input: %d entries", len(got))
+	}
+
+	// Already present (re-download of a done item) → no duplicate.
+	withCurrent := []models.MediaItem{siblings[0], siblings[1], current}
+	if got := buildSeriesPlanInput(withCurrent, current); len(got) != 3 {
+		t.Fatalf("duplicate plan input: %d entries", len(got))
+	}
+
+	// Sanity: with the fix, Plan must find the current item.
+	eps := mediaserver.Plan(testSeriesOpts(), "/dl", "Show", planItems(buildSeriesPlanInput(siblings, current)), nil)
+	found := false
+	for _, e := range eps {
+		if e.ItemID == "m3" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("plan does not contain the downloading item")
+	}
+}
+
+func testSeriesOpts() mediaserver.Options {
+	return mediaserver.Options{
+		Enabled:           true,
+		SeasonGranularity: mediaserver.GranularityYear,
+		EpisodeNumbering:  mediaserver.NumberingDate,
+		RootFolder:        "Series",
+		WriteNFO:          true,
+		WriteThumbnails:   false,
+		EpisodeFileFormat: "{{date}} - {{title}} S{{season}}E{{episode}}",
+	}
+}
+
+func hasPrefix(s, p string) bool {
+	return len(s) >= len(p) && s[:len(p)] == p
+}
+
+func jsonUnmarshal(data []byte, v any) error {
+	return json.Unmarshal(data, v)
+}

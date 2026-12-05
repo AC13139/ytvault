@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
 type cliSource struct {
@@ -47,10 +48,103 @@ func main() {
 		handleSource(base, os.Args[2:])
 	case "task":
 		handleTask(base, os.Args[2:])
+	case "media":
+		handleMedia(base, os.Args[2:])
 	default:
 		usage()
 		os.Exit(1)
 	}
+}
+
+// handleMedia implements `yd media reorganize [--dry-run] [--source <id>]`:
+// a one-time migration of the existing library into the series layout.
+// The command POSTs to the reorganize endpoint and polls the task until it
+// completes, then prints the migrated/skipped/failed summary.
+func handleMedia(base string, args []string) {
+	if len(args) == 0 || args[0] != "reorganize" {
+		fmt.Println("usage: yd media reorganize [--dry-run] [--source <source_id>]")
+		os.Exit(1)
+	}
+	dryRun := false
+	sourceID := ""
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--dry-run":
+			dryRun = true
+		case "--source":
+			i++
+			if i >= len(args) {
+				fmt.Println("usage: yd media reorganize --source <source_id>")
+				os.Exit(1)
+			}
+			sourceID = args[i]
+		default:
+			fmt.Printf("unknown flag: %s\n", args[i])
+			os.Exit(1)
+		}
+	}
+
+	var resp struct {
+		Task struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}
+	body := map[string]any{"sourceId": sourceID, "dryRun": dryRun}
+	data, err := json.Marshal(body)
+	must(err)
+	respBody, status := requestJSON(base+"/api/v1/media/reorganize", "POST", data)
+	if status < 200 || status >= 300 {
+		fmt.Printf("failed to start reorganize: HTTP %d\n%s\n", status, strings.TrimSpace(respBody))
+		os.Exit(1)
+	}
+	must(json.Unmarshal([]byte(respBody), &resp))
+	if resp.Task.ID == "" {
+		fmt.Println("failed to start reorganize: empty task id")
+		os.Exit(1)
+	}
+	fmt.Printf("reorganize task %s started (dryRun=%v)\n", resp.Task.ID, dryRun)
+
+	var task struct {
+		ID           string `json:"id"`
+		Status       string `json:"status"`
+		ErrorMessage string `json:"errorMessage"`
+		Result       string `json:"result"`
+	}
+	for i := 0; i < 300; i++ { // poll up to ~15 minutes
+		time.Sleep(3 * time.Second)
+		respBody, status := requestJSON(base+"/api/v1/tasks", "GET", nil)
+		if status != http.StatusOK {
+			continue
+		}
+		var list struct {
+			Items []struct {
+				ID           string `json:"id"`
+				Status       string `json:"status"`
+				ErrorMessage string `json:"errorMessage"`
+				Result       string `json:"result"`
+			} `json:"items"`
+		}
+		if json.Unmarshal([]byte(respBody), &list) != nil {
+			continue
+		}
+		found := false
+		for _, t := range list.Items {
+			if t.ID == resp.Task.ID {
+				task.ID, task.Status, task.ErrorMessage, task.Result = t.ID, t.Status, t.ErrorMessage, t.Result
+				found = true
+				break
+			}
+		}
+		if found && (task.Status == "succeeded" || task.Status == "failed") {
+			break
+		}
+	}
+	if task.Status == "succeeded" {
+		fmt.Println("reorganize finished:", strings.TrimSpace(task.Result))
+		return
+	}
+	fmt.Printf("reorganize %s: %s\n", task.Status, strings.TrimSpace(task.ErrorMessage))
+	os.Exit(1)
 }
 
 func handleSource(base string, args []string) {
@@ -94,7 +188,7 @@ func handleTask(base string, args []string) {
 }
 
 func get(url string) {
-	resp, err := http.Get(url)
+	resp, err := doRequest(http.MethodGet, url, nil)
 	must(err)
 	defer resp.Body.Close()
 	copyBody(resp.Body)
@@ -103,10 +197,42 @@ func get(url string) {
 func post(url string, body any) {
 	buf, err := json.Marshal(body)
 	must(err)
-	resp, err := http.Post(url, "application/json", bytes.NewReader(buf))
+	resp, err := doRequest(http.MethodPost, url, bytes.NewReader(buf))
 	must(err)
 	defer resp.Body.Close()
 	copyBody(resp.Body)
+}
+
+// doRequest sends a request, attaching Basic credentials when the server
+// asks for them.
+func doRequest(method, url string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(method, url, body)
+	if err != nil {
+		return nil, err
+	}
+	if method == http.MethodPost || method == http.MethodPut {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if user := getenv("YTVAULT_AUTH_USER", ""); user != "" {
+		req.SetBasicAuth(user, getenv("YTVAULT_AUTH_PASSWORD", ""))
+	}
+	return http.DefaultClient.Do(req)
+}
+
+// requestJSON performs an HTTP request and returns the response body and
+// status code. It is the shared helper for commands that need the raw JSON
+// (media reorganize) rather than the pretty printer.
+func requestJSON(url, method string, body []byte) (string, int) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	resp, err := doRequest(method, url, reader)
+	must(err)
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	must(err)
+	return string(data), resp.StatusCode
 }
 
 func copyBody(r io.Reader) {
@@ -242,6 +368,7 @@ Usage:
   yd source add <video|playlist|channel> <url>
   yd task list
   yd task run <task_id>
+  yd media reorganize [--dry-run] [--source <source_id>]
 `)
 }
 

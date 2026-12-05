@@ -1,0 +1,121 @@
+package mediaserver
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// FinalizeEpisode lays one episode on disk in a fixed order — directory →
+// video → thumbnail → NFO — so a media server never observes a dangling NFO
+// without its video. If the NFO step fails, the video move is rolled back
+// best-effort (restored to stagedVideo). Thumbnail failures are non-fatal.
+func FinalizeEpisode(ep Episode, stagedVideo string, nfo EpisodeNFO, opts Options, fetchThumb func() error) error {
+	if err := os.MkdirAll(ep.Dir, 0o755); err != nil {
+		return fmt.Errorf("create season dir: %w", err)
+	}
+	if err := MoveFile(stagedVideo, ep.VideoPath); err != nil {
+		return fmt.Errorf("move video: %w", err)
+	}
+
+	if opts.WriteThumbnails && fetchThumb != nil {
+		if err := fetchThumb(); err != nil {
+			// Missing thumbnails must never block the layout.
+			log.Printf("mediaserver: thumbnail skipped for %s: %v", ep.VideoID, err)
+		}
+	}
+
+	if opts.WriteNFO {
+		if err := WriteEpisodeNFO(ep.NFOPath, nfo); err != nil {
+			// Roll the video back so no half-finished episode remains; drop a
+			// thumbnail that was fetched for a layout that now failed.
+			if opts.WriteThumbnails && fetchThumb != nil {
+				_ = os.Remove(ep.ThumbPath)
+			}
+			if rbErr := MoveFile(ep.VideoPath, stagedVideo); rbErr != nil {
+				log.Printf("mediaserver: rollback of %s failed: %v", ep.VideoPath, rbErr)
+			}
+			return fmt.Errorf("write episode nfo: %w", err)
+		}
+	}
+	return nil
+}
+
+// MoveFile moves src to dst. Same filesystem uses os.Rename; cross-device
+// moves fall back to copy + size-verify + remove-source.
+func MoveFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	// Cross-device or unsupported rename: copy, verify, then drop the source.
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		os.Remove(tmp)
+		return copyErr
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return closeErr
+	}
+	if err := verifySameSize(src, tmp); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Remove(src)
+}
+
+func verifySameSize(src, dst string) error {
+	si, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	di, err := os.Stat(dst)
+	if err != nil {
+		return err
+	}
+	if si.Size() != di.Size() {
+		return fmt.Errorf("size mismatch after copy: %d != %d", si.Size(), di.Size())
+	}
+	return nil
+}
+
+// RemoveEmptyDirsUpTo removes directories that became empty, walking from dir
+// upwards. It stops at (and never removes) root, and refuses anything outside
+// root. Returns the number of directories removed.
+func RemoveEmptyDirsUpTo(dir, root string) int {
+	root = filepath.Clean(root)
+	removed := 0
+	cur := filepath.Clean(dir)
+	for cur != root && strings.HasPrefix(cur, root+string(filepath.Separator)) {
+		if info, err := os.Lstat(cur); err != nil || !info.IsDir() {
+			break // gone already, or not a real directory
+		}
+		if err := os.Remove(cur); err != nil {
+			break // not empty (or not removable) — stop walking up
+		}
+		removed++
+		cur = filepath.Dir(cur)
+	}
+	return removed
+}

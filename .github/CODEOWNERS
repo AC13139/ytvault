@@ -1,0 +1,13 @@
+# Code owners for this repository.
+#
+# Owners are automatically requested for review on any pull request that
+# touches a matching path.
+#
+# The `*` rule already assigns the maintainer to every file, and CODEOWNERS
+# rules are additive — a narrower path rule cannot remove an owner that a
+# broader rule already assigned. Listing paths here would therefore be
+# redundant, so only the default rule is used.
+#
+# Docs: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+*                           @AC13139
