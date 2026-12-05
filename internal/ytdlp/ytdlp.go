@@ -73,6 +73,11 @@ func downloadArgs() []string {
 	args = append(args,
 		// Trim trailing spaces from uploader/channel names (e.g. "王志安 " → "王志安")
 		"--replace-in-metadata", "uploader,channel", "\\s+$", "",
+		// Clamp staged filenames below the POSIX 255-byte component limit
+		// (yt-dlp counts characters; 80 chars ≈ 240 bytes for CJK). The
+		// mediaserver reorganize step clamps final names precisely via
+		// SanitizeName — this only protects the raw download directory.
+		"--trim-filenames", "80",
 	)
 	return args
 }
