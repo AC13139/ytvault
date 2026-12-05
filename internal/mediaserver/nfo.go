@@ -42,6 +42,38 @@ func WriteEpisodeNFO(path string, ep EpisodeNFO) error {
 	return writeXML(path, ep)
 }
 
+// episodeNumbers is the part of an episode NFO that identifies the episode.
+type episodeNumbers struct {
+	XMLName xml.Name `xml:"episodedetails"`
+	Season  *int     `xml:"season"`
+	Episode *int     `xml:"episode"`
+}
+
+// ReadEpisodeNumbers returns the season and episode numbers an episode NFO
+// carries. ok is false when the file is not an <episodedetails> document or
+// has no usable episode number — the state a media server leaves behind when
+// it rewrites the NFO of an entry that has no episode number (Issue #21).
+// err is non-nil only when the file itself cannot be read.
+func ReadEpisodeNumbers(path string) (season, episode int, ok bool, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	season, episode, ok = decodeEpisodeNumbers(data)
+	return season, episode, ok, nil
+}
+
+func decodeEpisodeNumbers(data []byte) (season, episode int, ok bool) {
+	var n episodeNumbers
+	if err := xml.Unmarshal(data, &n); err != nil {
+		return 0, 0, false
+	}
+	if n.Season == nil || n.Episode == nil || *n.Season < 0 || *n.Episode < 1 {
+		return 0, 0, false
+	}
+	return *n.Season, *n.Episode, true
+}
+
 func writeXML(path string, v any) error {
 	data, err := xml.MarshalIndent(v, "", "  ")
 	if err != nil {

@@ -1,8 +1,10 @@
 package mediaserver
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -83,6 +85,18 @@ func MoveFile(src, dst string) error {
 		return err
 	}
 	return os.Remove(src)
+}
+
+// MoveFileNoReplace is MoveFile that refuses to displace an existing file.
+// os.Rename — and the copy fallback — silently replaces whatever sits at dst,
+// so a video is only ever moved onto a planned path through here (Issue #21).
+func MoveFileNoReplace(src, dst string) error {
+	if _, err := os.Lstat(dst); err == nil {
+		return fmt.Errorf("target already exists: %s", dst)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return MoveFile(src, dst)
 }
 
 func verifySameSize(src, dst string) error {

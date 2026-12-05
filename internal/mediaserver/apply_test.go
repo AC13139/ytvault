@@ -132,3 +132,31 @@ func TestPlanDeterminismAcrossRuns(t *testing.T) {
 		}
 	}
 }
+
+// TestMoveFileNoReplace: an occupied target is never displaced. os.Rename
+// would silently replace it, which costs a video when a planned path is
+// already taken (Issue #21).
+func TestMoveFileNoReplace(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.mp4")
+	dst := filepath.Join(dir, "dst.mp4")
+	writeFile(t, src, "NEW")
+	writeFile(t, dst, "OLD")
+
+	if err := MoveFileNoReplace(src, dst); err == nil {
+		t.Fatal("occupied target: expected an error")
+	}
+	for path, want := range map[string]string{src: "NEW", dst: "OLD"} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Errorf("%s = %q (%v), want %q", path, got, err, want)
+		}
+	}
+
+	if err := MoveFileNoReplace(src, filepath.Join(dir, "sub", "moved.mp4")); err != nil {
+		t.Fatalf("free target: %v", err)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Errorf("source still present after move: %v", err)
+	}
+}
