@@ -131,6 +131,23 @@ func (s *Store) saveLocked() error {
 	return os.Rename(tmp, s.path)
 }
 
+// CheckWritable verifies that the state file can be saved, without changing
+// anything. A caller that is about to move files uses it to fail before the
+// first move rather than halfway through, when putting things back would need
+// the very writes that are failing.
+func (s *Store) CheckWritable() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked()
+}
+
+// StatePath returns the path of the state file.
+func (s *Store) StatePath() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.path
+}
+
 // ── Sources ──────────────────────────────────────────────────────────────────
 
 func (s *Store) ListSources() []models.Source {

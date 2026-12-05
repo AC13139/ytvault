@@ -42,19 +42,46 @@ func New(s *store.Store, downloadDir string) *Worker {
 	}
 }
 
-// lockSource serializes series-layout work per source so concurrent
-// downloads of the same source cannot race on planning and renaming.
-// Returns the unlock function.
-func (w *Worker) lockSource(sourceID string) func() {
+// sourceMutex returns the per-source lock, creating it on first use.
+func (w *Worker) sourceMutex(sourceID string) *sync.Mutex {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	mu := w.srcLocks[sourceID]
 	if mu == nil {
 		mu = &sync.Mutex{}
 		w.srcLocks[sourceID] = mu
 	}
-	w.mu.Unlock()
+	return mu
+}
+
+// lockSource serializes series-layout work per source so concurrent
+// downloads of the same source cannot race on planning and renaming.
+// Returns the unlock function.
+func (w *Worker) lockSource(sourceID string) func() {
+	mu := w.sourceMutex(sourceID)
 	mu.Lock()
 	return func() { mu.Unlock() }
+}
+
+// sourceLockPoll is how often lockSourceCtx re-tries a lock that is taken.
+const sourceLockPoll = 100 * time.Millisecond
+
+// lockSourceCtx is lockSource for a caller that may have to wait it out. A
+// download holds its source's lock for the whole download, so a reorganize
+// queued behind one polls instead of blocking, and stops as soon as ctx is
+// cancelled.
+func (w *Worker) lockSourceCtx(ctx context.Context, sourceID string) (func(), error) {
+	for {
+		mu := w.sourceMutex(sourceID)
+		if mu.TryLock() {
+			return func() { mu.Unlock() }, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(sourceLockPoll):
+		}
+	}
 }
 
 // CancelTask stops a running task.
