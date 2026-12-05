@@ -107,6 +107,12 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/sources/{id}/cleanup-preview", a.handleCleanupPreview)
 	mux.HandleFunc("POST /api/v1/sources/{id}/cleanup", a.handleCleanup)
 	mux.HandleFunc("PUT /api/v1/sources/{id}/retention", a.handleSetRetention)
+	mux.HandleFunc("GET /api/v1/sources/{id}/series", a.handleGetSourceSeries)
+	mux.HandleFunc("PUT /api/v1/sources/{id}/series", a.handlePutSourceSeries)
+	mux.HandleFunc("PUT /api/v1/sources/{id}/series-title", a.handlePutSourceSeriesTitle)
+	mux.HandleFunc("GET /api/v1/sources/{id}/series/plan", a.handleGetSourceSeriesPlan)
+	mux.HandleFunc("POST /api/v1/media/reorganize", a.handleReorganizeMedia)
+	mux.HandleFunc("GET /api/v1/media/reorganize/preview", a.handleReorganizePreview)
 	mux.HandleFunc("POST /api/v1/media/download-all-pending", a.handleDownloadAllPending)
 	mux.HandleFunc("POST /api/v1/tasks/{id}/execute", a.handleExecuteTask)
 	mux.HandleFunc("POST /api/v1/tasks/{id}/cancel", a.handleCancelTask)
@@ -605,10 +611,57 @@ func (a *App) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	var cfg models.Config
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
+	}
+	// PATCH semantics: only fields present in the request are applied, so
+	// older UIs saving a subset can never clobber newer settings (e.g.
+	// config.series). Explicit nulls clear pointer fields.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	cfg := a.store.GetConfig()
+	var patch struct {
+		FolderFormat           *string `json:"folderFormat"`
+		FileFormat             *string `json:"fileFormat"`
+		PlaylistFolderOverride *bool   `json:"playlistFolderOverride"`
+		PlaylistFileOverride   *bool   `json:"playlistFileOverride"`
+		VideoFormat            *string `json:"videoFormat"`
+		MaxConcurrent          *int    `json:"maxConcurrent"`
+		DefaultRetentionDays   *int    `json:"defaultRetentionDays"`
+		Series                 *models.SeriesSettings
+	}
+	if err := json.Unmarshal(raw, &patch); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if v := patch.FolderFormat; v != nil {
+		cfg.FolderFormat = *v
+	}
+	if v := patch.FileFormat; v != nil {
+		cfg.FileFormat = *v
+	}
+	if v := patch.PlaylistFolderOverride; v != nil {
+		cfg.PlaylistFolderOverride = *v
+	}
+	if v := patch.PlaylistFileOverride; v != nil {
+		cfg.PlaylistFileOverride = *v
+	}
+	if v := patch.VideoFormat; v != nil {
+		cfg.VideoFormat = *v
+	}
+	if v := patch.MaxConcurrent; v != nil {
+		cfg.MaxConcurrent = *v
+	}
+	if v := patch.DefaultRetentionDays; v != nil {
+		cfg.DefaultRetentionDays = *v
+	}
+	if _, present := fields["series"]; present {
+		cfg.Series = patch.Series // may be nil (explicit null) to disable
 	}
 	if err := a.store.UpdateConfig(cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, "save_failed", err.Error())

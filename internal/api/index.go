@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
@@ -173,6 +174,10 @@ func buildActionsCell(sourceID string, kind models.SourceKind, hasSchedule bool,
 			sid, posterBtn, sid,
 		)
 	}
+	seriesBtn := fmt.Sprintf(
+		` <button class="btn-sm btn-gray" title="Migrate existing downloads into the Series layout (moves files on disk; preview shown first)" onclick="reorganizeSource('%s')">Series</button>`,
+		sid,
+	)
 	if kind == models.SourceKindCollection {
 		// Collections: no reindex, no schedule. Poster + retention + cleanup + remove.
 		return fmt.Sprintf(
@@ -183,11 +188,12 @@ func buildActionsCell(sourceID string, kind models.SourceKind, hasSchedule bool,
 				`<span class="src-meta" style="font-size:11px">Retention:</span>`+
 				`%s`+
 				`<button class="btn-sm btn-gray" title="Delete old downloaded media based on retention" onclick="cleanupSource('%s')">Clean up</button>`+
+				`%s`+
 				` <button class="btn-sm btn-orange" title="Remove this collection and all its media" onclick="deleteSource(this,'%s')">Remove</button>`+
 				`</div>`,
 			posterBtn,
 			buildRetentionSelect(sourceID, retentionDays),
-			sid, sid,
+			sid, seriesBtn, sid,
 		)
 	}
 	schedBtn := ""
@@ -209,14 +215,35 @@ func buildActionsCell(sourceID string, kind models.SourceKind, hasSchedule bool,
 			`%s`+
 			`<button class="btn-sm btn-gray" title="Delete old downloaded media based on retention" onclick="cleanupSource('%s')">Clean up</button>`+
 			`%s`+
+			`%s`+
 			` <button class="btn-sm btn-orange" title="Remove this source and all its media" onclick="deleteSource(this,'%s')">Remove</button>`+
 			`</div>`,
 		sid, buildDateAfterOptions(dateAfter),
 		sid, sid,
 		schedBtn,
 		buildRetentionSelect(sourceID, retentionDays),
-		sid, posterBtn, sid,
+		sid, posterBtn, seriesBtn, sid,
 	)
+}
+
+// reorganizeResultShort renders the compact JSON task result as a short
+// one-line summary for the Tasks table.
+func reorganizeResultShort(result string) string {
+	var s struct {
+		DryRun   bool `json:"dryRun"`
+		Migrated int  `json:"migrated"`
+		Skipped  int  `json:"skipped"`
+		Failed   int  `json:"failed"`
+		Sources  int  `json:"sources"`
+	}
+	if err := json.Unmarshal([]byte(result), &s); err != nil {
+		return "done"
+	}
+	label := "moved"
+	if s.DryRun {
+		label = "preview"
+	}
+	return fmt.Sprintf("%s: %d %s · %d skipped · %d failed", label, s.Migrated, label, s.Skipped, s.Failed)
 }
 
 // ── Main handler ──────────────────────────────────────────────────────────────
@@ -492,6 +519,8 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		typeLabel := "Index"
 		if t.Type == "download" {
 			typeLabel = "Download"
+		} else if t.Type == "reorganize" {
+			typeLabel = "Reorganize"
 		}
 
 		// Resolve entity to human name
@@ -548,13 +577,22 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			}
 		}
 		createdAt := t.CreatedAt.UTC().Format("2006-01-02 15:04")
+		resultCell := ""
+		if t.Result != "" {
+			summary := html.EscapeString(reorganizeResultShort(t.Result))
+			resultCell = fmt.Sprintf(
+				` <span class="src-meta" title="%s" style="cursor:help;font-size:11px;color:var(--text-secondary)">%s</span>`,
+				html.EscapeString(t.Result), summary,
+			)
+		}
 		taskRows = append(taskRows, fmt.Sprintf(
-			`<tr data-status="%s"><td>%s</td><td title="%s">%s</td><td>%s</td><td class="src-meta">%s</td><td class="row-actions">%s</td></tr>`,
+			`<tr data-status="%s"><td>%s</td><td title="%s">%s</td><td>%s</td><td class="src-meta">%s%s</td><td class="row-actions">%s</td></tr>`,
 			html.EscapeString(string(t.Status)),
 			html.EscapeString(typeLabel),
 			html.EscapeString(entityName), html.EscapeString(entityName),
 			statusCell,
 			createdAt,
+			resultCell,
 			action,
 		))
 	}
@@ -1331,6 +1369,52 @@ tr[data-status="queued"] td{opacity:0.6}
   </div>
 
   <div class="card">
+    <div class="card-header"><span class="card-title">Media Server (Emby / Jellyfin)</span></div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text);cursor:pointer;margin-bottom:10px">
+      <input type="checkbox" id="cfg-series-enabled" style="width:auto;margin:0"> Organize downloads as TV series (Season folders + .nfo + thumbnails)
+    </label>
+    <div class="form-row">
+      <label>Season granularity</label>
+      <select id="cfg-series-granularity">
+        <option value="year">Year — Season 2026 (recommended)</option>
+        <option value="month">Month — Season 202612</option>
+        <option value="week">Week — Season 202649</option>
+        <option value="single">Single — Season 1</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label>Episode numbering</label>
+      <select id="cfg-series-numbering">
+        <option value="date">Date code — stable, never renumbers (recommended)</option>
+        <option value="ascending">Ascending — oldest = E1</option>
+        <option value="descending">Descending — newest = E1</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label>Series root folder</label>
+      <input type="text" id="cfg-series-root" placeholder="Series" style="max-width:220px">
+    </div>
+    <div style="margin:10px 0;padding:12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:10px">
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;margin-bottom:6px">
+        <input type="checkbox" id="cfg-series-nfo" style="width:auto;margin:0"> Write .nfo metadata (tvshow.nfo / episode .nfo)
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;margin-bottom:6px">
+        <input type="checkbox" id="cfg-series-thumbs" style="width:auto;margin:0"> Download thumbnails (poster.jpg / &lt;episode&gt;-thumb.jpg)
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer">
+        <input type="checkbox" id="cfg-series-renumber" style="width:auto;margin:0"> Auto-renumber seasons on new downloads (descending only)
+      </label>
+    </div>
+    <p class="src-meta" style="margin:0 0 6px 0">Episodes go to <span class="mono-sm">&lt;download dir&gt;/Series/&lt;series&gt;/Season …/</span> — point your Emby/Jellyfin TV library at that folder. Use the "Series" button on a source to migrate its existing downloads (moves files on disk, preview shown first).</p>
+    <p class="src-meta" style="margin:0 0 6px 0;color:var(--danger-text)">Descending + auto-renumber renames episodes on every new download; media servers may briefly show duplicate entries until a rescan. Auto-renumber is off by default — new episodes then append after the highest number.</p>
+    <p class="src-meta" style="margin:0">Month/Week granularity produces large season numbers (202612 / 202649); clients render them correctly but they sort oddly in "by episode" views.</p>
+    <div style="margin-top:12px">
+      <button class="btn-primary" onclick="withLoading(this,saveConfig)">Save Settings</button>
+      <span id="cfg-series-status" class="src-meta" style="margin-left:8px"></span>
+    </div>
+  </div>
+
+  <div class="card">
     <div class="card-header"><span class="card-title">About</span></div>
     <div class="about-meta" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px">
       <span style="font-weight:600;font-size:16px;color:var(--text)">YtVault</span>
@@ -1977,6 +2061,7 @@ function initPager(tbodyId,pagerId,defaultSize){
   render();
   return api;
 }
+let cfgSeriesBase=null;
 async function loadConfig(){
   try{
     // Restore design theme selector
@@ -1994,7 +2079,27 @@ async function loadConfig(){
     setSelect('cfg-retention',String(c.defaultRetentionDays||0));
     document.getElementById('cfg-pl-folder').checked=c.playlistFolderOverride!==false;
     document.getElementById('cfg-pl-file').checked=c.playlistFileOverride!==false;
+    const s=c.series||{};
+    cfgSeriesBase=s;
+    document.getElementById('cfg-series-enabled').checked=!!s.enabled;
+    setSelect('cfg-series-granularity',s.seasonGranularity||'year');
+    setSelect('cfg-series-numbering',s.episodeNumbering||'date');
+    document.getElementById('cfg-series-root').value=s.rootFolder||'Series';
+    document.getElementById('cfg-series-nfo').checked=s.writeNfo!==false;
+    document.getElementById('cfg-series-thumbs').checked=s.writeThumbnails!==false;
+    document.getElementById('cfg-series-renumber').checked=!!s.renumberOnDownload;
   }catch(e){}
+}
+function seriesConfigBody(){
+  return Object.assign({},cfgSeriesBase||{},{
+    enabled:document.getElementById('cfg-series-enabled').checked,
+    seasonGranularity:document.getElementById('cfg-series-granularity').value,
+    episodeNumbering:document.getElementById('cfg-series-numbering').value,
+    rootFolder:(document.getElementById('cfg-series-root').value||'Series').trim(),
+    writeNfo:document.getElementById('cfg-series-nfo').checked,
+    writeThumbnails:document.getElementById('cfg-series-thumbs').checked,
+    renumberOnDownload:document.getElementById('cfg-series-renumber').checked
+  });
 }
 async function saveConfig(){
   const body={
@@ -2004,10 +2109,34 @@ async function saveConfig(){
     playlistFileOverride:document.getElementById('cfg-pl-file').checked,
     videoFormat:document.getElementById('cfg-format').value,
     maxConcurrent:parseInt(document.getElementById('cfg-concurrent').value)||1,
-    defaultRetentionDays:parseInt(document.getElementById('cfg-retention').value)||0
+    defaultRetentionDays:parseInt(document.getElementById('cfg-retention').value)||0,
+    series:seriesConfigBody()
   };
   const res=await fetch('/api/v1/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   if(res.ok){toast('Settings saved','ok');}else{toast('Failed to save','err');}
+}
+async function reorganizeSource(sourceId){
+  try{
+    const q=sourceId?('?sourceId='+encodeURIComponent(sourceId)):'';
+    const res=await fetch('/api/v1/media/reorganize/preview'+q);
+    const d=await res.json();
+    const list=(d.previews||[]).filter(p=>p.enabled);
+    if(!list.length){toast('Series organization is disabled — enable it in Settings first','err');return;}
+    let line='Series migration preview:\n';
+    let total=0;
+    list.forEach(p=>{
+      total+=p.wouldMove;
+      line+='\n"'+p.seriesTitle+'": move '+p.wouldMove+', already organized '+p.alreadyOrganized+
+        ', no date yet '+p.missingDates+(p.skippedActive?', skipped '+p.skippedActive:'');
+      (p.episodes||[]).slice(0,5).forEach(e=>{line+='\n  '+e;});
+      if((p.episodes||[]).length>5)line+='\n  …';
+    });
+    line+='\n\nThis MOVES '+total+' file(s) on disk under the Series folder. Start migration now?';
+    if(!confirm(line))return;
+    const r2=await fetch('/api/v1/media/reorganize',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sourceId:sourceId||'',dryRun:false})});
+    if(r2.ok){toast('Reorganize task started — see Tasks','ok');showTab('tasks');}
+    else{const e2=await r2.json().catch(()=>({}));toast(e2.message||e2.error||'Failed to start','err');}
+  }catch(e){toast('Preview failed','err');}
 }
 window.onload=function(){
   // Restore theme
