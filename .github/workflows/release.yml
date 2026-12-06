@@ -86,8 +86,15 @@ jobs:
           build-args: |
             VERSION=${{ steps.buildmeta.outputs.version }}
             COMMIT=${{ steps.buildmeta.outputs.commit }}
+          # The Go builder stage is cached; the runtime stage is not. A cached
+          # `apt-get install` layer keeps the Debian package versions it
+          # resolved when it was first built — that is how ffmpeg 7.1.5
+          # (CVE-2026-135736) stayed in `latest` on 2026-12-06, two days after
+          # Debian published the fix. `no-cache-filters` is what excludes a
+          # stage; the cache `scope` only renames the bucket.
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          no-cache-filters: runtime
 
       # SLSA provenance for the published image (free for public repositories).
       - name: Attest build provenance
