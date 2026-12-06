@@ -132,3 +132,78 @@ func TestPlanDeterminismAcrossRuns(t *testing.T) {
 		}
 	}
 }
+
+// TestMoveFileNoReplace: an occupied target is never displaced. os.Rename
+// would silently replace it, which costs a video when a planned path is
+// already taken (Issue #21).
+func TestMoveFileNoReplace(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.mp4")
+	dst := filepath.Join(dir, "dst.mp4")
+	writeFile(t, src, "NEW")
+	writeFile(t, dst, "OLD")
+
+	if err := MoveFileNoReplace(src, dst); err == nil {
+		t.Fatal("occupied target: expected an error")
+	}
+	for path, want := range map[string]string{src: "NEW", dst: "OLD"} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Errorf("%s = %q (%v), want %q", path, got, err, want)
+		}
+	}
+
+	if err := MoveFileNoReplace(src, filepath.Join(dir, "sub", "moved.mp4")); err != nil {
+		t.Fatalf("free target: %v", err)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Errorf("source still present after move: %v", err)
+	}
+}
+
+// TestWriteEpisodeNFODoesNotFollowSymlink: the temporary file the NFO is
+// written through must not be a planted symbolic link. Writing through one
+// would overwrite an arbitrary file the process can write.
+func TestWriteEpisodeNFODoesNotFollowSymlink(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim.txt")
+	writeFile(t, victim, "IMPORTANT")
+
+	// A symlink at the fixed temporary name the old code used.
+	if err := os.Symlink(victim, filepath.Join(dir, "ep.nfo.tmp")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	if err := WriteEpisodeNFO(filepath.Join(dir, "ep.nfo"), EpisodeNFO{Title: "A", Season: 2026, Episode: 1}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(victim)
+	if err != nil || string(got) != "IMPORTANT" {
+		t.Errorf("the planted symlink was written through: %q, %v", got, err)
+	}
+}
+
+// TestReadEpisodeNumbersRefusesHugeFile: a media server can write an NFO of
+// any size. Reading one into memory is not worth the risk.
+func TestReadEpisodeNumbersRefusesHugeFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.nfo")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("<episodedetails><plot>"); err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, maxNFOSize+1024)
+	for i := range big {
+		big[i] = 'x'
+	}
+	if _, err := f.Write(big); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	if _, _, ok, err := ReadEpisodeNumbers(path); err == nil || ok {
+		t.Errorf("a huge nfo was read: ok=%v err=%v", ok, err)
+	}
+}
