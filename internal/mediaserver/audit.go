@@ -11,8 +11,8 @@ import (
 	"strings"
 )
 
-// videoExtensions are the video files an episode NFO can belong to.
-var videoExtensions = map[string]bool{
+// VideoExtensions are the video files an episode NFO can belong to.
+var VideoExtensions = map[string]bool{
 	".mp4": true, ".mkv": true, ".webm": true, ".mov": true,
 	".m4v": true, ".avi": true, ".ts": true, ".flv": true,
 }
@@ -77,7 +77,7 @@ func auditDir(dir, rel string, rep *AuditReport, uses map[[2]int]int) error {
 
 	videos := map[string]bool{}
 	for _, e := range entries {
-		if !e.IsDir() && videoExtensions[strings.ToLower(filepath.Ext(e.Name()))] {
+		if !e.IsDir() && VideoExtensions[strings.ToLower(filepath.Ext(e.Name()))] {
 			videos[strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))] = true
 		}
 	}

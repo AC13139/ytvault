@@ -35,6 +35,13 @@ type cliTask struct {
 	ErrorMessage string `json:"errorMessage"`
 }
 
+// Version and Commit are set at build time. The CLI ships in the container
+// image, so being able to ask it which build it is matters.
+var (
+	Version = "dev"
+	Commit  = "unknown"
+)
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -42,6 +49,8 @@ func main() {
 	}
 	base := getenv("YTVAULT_API", "http://127.0.0.1:8080")
 	switch os.Args[1] {
+	case "version":
+		fmt.Printf("yd %s (%s)\n", Version, Commit)
 	case "health":
 		get(base + "/healthz")
 	case "source":
@@ -363,12 +372,15 @@ func usage() {
 	fmt.Print(`YtVault CLI
 
 Usage:
+  yd version
   yd health
   yd source list
   yd source add <video|playlist|channel> <url>
   yd task list
   yd task run <task_id>
   yd media reorganize [--dry-run] [--source <source_id>]
+
+The API address comes from YTVAULT_API, and defaults to http://127.0.0.1:8080.
 `)
 }
 

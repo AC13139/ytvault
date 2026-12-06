@@ -590,6 +590,15 @@ func (s *Store) ListMediaItemsBySource(sourceID string) []models.MediaItem {
 	return out
 }
 
+// ListMediaItems returns every media item.
+func (s *Store) ListMediaItems() []models.MediaItem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]models.MediaItem, 0, len(s.state.MediaItems))
+	out = append(out, s.state.MediaItems...)
+	return out
+}
+
 func (s *Store) GetMediaItem(id string) (models.MediaItem, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

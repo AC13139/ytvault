@@ -12,7 +12,10 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT}" \
-    -o /app/ytvault-api ./apps/api
+    -o /app/ytvault-api ./apps/api && \
+CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
+    -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT}" \
+    -o /app/yd ./apps/cli
 
 # ── Runtime stage ──────────────────────────────────────────────────────────────
 FROM python:3.15-slim
@@ -29,6 +32,7 @@ RUN useradd -r -u 1000 -m ytvault && \
     chown -R ytvault:ytvault /data
 
 COPY --from=builder /app/ytvault-api /usr/local/bin/ytvault-api
+COPY --from=builder /app/yd /usr/local/bin/yd
 
 ENV YTVAULT_ADDR=:8080
 ENV YTVAULT_DATA_PATH=/data/state.json

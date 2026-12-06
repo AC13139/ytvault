@@ -264,6 +264,7 @@ go run ./apps/cli <command>
 
 ```bash
 yd health                                # check server health
+yd version                               # show the build
 yd source list                           # list all sources
 yd source add video    <url>             # add a video source
 yd source add playlist <url>             # add a playlist source
@@ -273,6 +274,16 @@ yd task run <task_id>                    # stub-complete a queued task
 yd media reorganize [--dry-run]          # one-time migration into series layout (all sources)
 yd media reorganize --source <id>        # migrate a single source
 ```
+
+The CLI ships in the container image, so it can be run where the library
+lives:
+
+```bash
+docker compose exec ytvault yd media reorganize --dry-run
+```
+
+It talks to the API at `YTVAULT_API`, which defaults to
+`http://127.0.0.1:8080` — the API in the same container.
 
 ---
 

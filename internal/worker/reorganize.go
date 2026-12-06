@@ -189,6 +189,10 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 		w.writeSeriesRoot(filepath.Join(w.downloadDir, opts.RootFolder, seriesName), src, title, opts)
 	}
 
+	// The directories the videos are leaving. Their sidecars have to be
+	// dealt with once the moves are done.
+	legacyDirs := map[string]bool{}
+
 	for _, ep := range eps {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -233,9 +237,165 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 			summary.addFail(fmt.Sprintf("%s (%s): %v", it.Title, it.ID, err))
 			continue
 		}
+		if oldDir := filepath.Dir(live.FilePath); oldDir != filepath.Dir(target.VideoPath) {
+			legacyDirs[oldDir] = true
+		}
 		summary.Migrated++
 	}
+
+	if !task.DryRun {
+		w.removeOrphanSidecars(legacyDirs)
+	}
 	return nil
+}
+
+// removeOrphanSidecars deletes the sidecars left behind in the directories a
+// source's videos have moved away from.
+//
+// A sidecar ytvault recorded is handled when the episode moves. But a sidecar
+// a media server wrote — for an entry it had, before the video was moved —
+// was never recorded, and it names the episode number the video had back
+// then. Left behind, it is metadata without a video: a media server still
+// lists it, and an NFO claiming an episode another video now has is what
+// makes it merge two videos into one entry (Issue #21).
+//
+// Only a sidecar with no video next to it is removed, and never one that the
+// state records as belonging to an item — of any source, since two sources
+// can share a directory.
+func (w *Worker) removeOrphanSidecars(legacyDirs map[string]bool) {
+	if len(legacyDirs) == 0 {
+		return
+	}
+	keep := w.liveSidecarPaths()
+	for dir := range legacyDirs {
+		removed := w.removeOrphanSidecarsIn(dir, keep)
+		if removed > 0 {
+			log.Printf("worker: removed %d orphan sidecar(s) from %s", removed, dir)
+		}
+		// The directory may be empty now that its videos and sidecars are gone.
+		mediaserver.RemoveEmptyDirsUpTo(dir, w.downloadDir)
+	}
+}
+
+// liveSidecarPaths collects the sidecar paths the state still points at. Those
+// files belong to an episode and are never removed.
+func (w *Worker) liveSidecarPaths() map[string]bool {
+	keep := map[string]bool{}
+	for _, it := range w.store.ListMediaItems() {
+		if it.NFOPath != "" {
+			keep[it.NFOPath] = true
+		}
+		if it.ThumbnailPath != "" {
+			keep[it.ThumbnailPath] = true
+		}
+	}
+	return keep
+}
+
+// removeOrphanSidecarsIn removes the sidecars in one directory that have no
+// video next to them, and returns how many it removed.
+func (w *Worker) removeOrphanSidecarsIn(dir string, keep map[string]bool) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	videos := videoNamesBelow(dir)
+
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() {
+			continue
+		}
+		base, ok := sidecarBase(name)
+		if !ok || !isEpisodeSidecar(name) {
+			continue
+		}
+		if videos[base] {
+			continue // a video for it is still there
+		}
+		path := filepath.Join(dir, name)
+		if keep[path] {
+			continue // the state says this one belongs to an episode
+		}
+		removable, ok := w.staleSidecarPath(path, sidecarSuffix(name))
+		if !ok {
+			continue
+		}
+		if err := os.Remove(removable); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("worker: could not remove orphan sidecar %s: %v", path, err)
+			continue
+		}
+		removed++
+	}
+	return removed
+}
+
+// videoNamesBelow collects the names of the videos in a directory and in the
+// directories below it. A sidecar whose video is in a subdirectory still
+// belongs to an episode, so the sweep must not take it.
+func videoNamesBelow(dir string) map[string]bool {
+	names := map[string]bool{}
+	collectVideoNames(dir, 0, names)
+	return names
+}
+
+// maxSidecarSearchDepth bounds how far below a directory the sweep looks for
+// the video a sidecar belongs to.
+const maxSidecarSearchDepth = 4
+
+func collectVideoNames(dir string, depth int, names map[string]bool) {
+	if depth > maxSidecarSearchDepth {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() {
+			collectVideoNames(filepath.Join(dir, name), depth+1, names)
+			continue
+		}
+		ext := filepath.Ext(name)
+		if _, ok := mediaserver.VideoExtensions[strings.ToLower(ext)]; ok {
+			names[strings.TrimSuffix(name, ext)] = true
+		}
+	}
+}
+
+// sidecarSuffix returns the suffix that marks a file as an episode sidecar.
+func sidecarSuffix(name string) string {
+	switch {
+	case strings.HasSuffix(name, "-thumb.jpg"):
+		return "-thumb.jpg"
+	case strings.HasSuffix(name, ".nfo"):
+		return ".nfo"
+	}
+	return ""
+}
+
+// sidecarBase returns the name of the video a sidecar belongs to.
+func sidecarBase(name string) (string, bool) {
+	switch suffix := sidecarSuffix(name); suffix {
+	case "":
+		return "", false
+	case "-thumb.jpg":
+		return strings.TrimSuffix(name, suffix), true
+	default:
+		// A media server can write the NFO with a format suffix, as in
+		// "video.f251.nfo". Its video is "video.mp4", so the base is the
+		// name without any extension chain.
+		return strings.TrimSuffix(name, filepath.Ext(name)), true
+	}
+}
+
+// isEpisodeSidecar reports whether a file is the sidecar of an episode. The
+// series-level tvshow.nfo is not one: it describes the series, not an
+// episode, and it must survive the sweep.
+func isEpisodeSidecar(name string) bool {
+	return !strings.EqualFold(name, "tvshow.nfo")
 }
 
 // backfillMetadata probes items that lack an upload date or a description.
