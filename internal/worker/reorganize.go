@@ -244,7 +244,7 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 	}
 
 	if !task.DryRun {
-		w.removeOrphanSidecars(src, legacyDirs)
+		w.removeOrphanSidecars(legacyDirs)
 	}
 	return nil
 }
@@ -262,7 +262,7 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 // Only a sidecar with no video next to it is removed, and never one that the
 // state records as belonging to an item — of any source, since two sources
 // can share a directory.
-func (w *Worker) removeOrphanSidecars(src models.Source, legacyDirs map[string]bool) {
+func (w *Worker) removeOrphanSidecars(legacyDirs map[string]bool) {
 	if len(legacyDirs) == 0 {
 		return
 	}
@@ -299,15 +299,7 @@ func (w *Worker) removeOrphanSidecarsIn(dir string, keep map[string]bool) int {
 	if err != nil {
 		return 0
 	}
-	videos := map[string]bool{}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		if _, ok := mediaserver.VideoExtensions[strings.ToLower(filepath.Ext(e.Name()))]; ok {
-			videos[strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))] = true
-		}
-	}
+	videos := videoNamesBelow(dir)
 
 	removed := 0
 	for _, e := range entries {
@@ -320,7 +312,7 @@ func (w *Worker) removeOrphanSidecarsIn(dir string, keep map[string]bool) int {
 			continue
 		}
 		if videos[base] {
-			continue // a video is still next to it
+			continue // a video for it is still there
 		}
 		path := filepath.Join(dir, name)
 		if keep[path] {
@@ -337,6 +329,40 @@ func (w *Worker) removeOrphanSidecarsIn(dir string, keep map[string]bool) int {
 		removed++
 	}
 	return removed
+}
+
+// videoNamesBelow collects the names of the videos in a directory and in the
+// directories below it. A sidecar whose video is in a subdirectory still
+// belongs to an episode, so the sweep must not take it.
+func videoNamesBelow(dir string) map[string]bool {
+	names := map[string]bool{}
+	collectVideoNames(dir, 0, names)
+	return names
+}
+
+// maxSidecarSearchDepth bounds how far below a directory the sweep looks for
+// the video a sidecar belongs to.
+const maxSidecarSearchDepth = 4
+
+func collectVideoNames(dir string, depth int, names map[string]bool) {
+	if depth > maxSidecarSearchDepth {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() {
+			collectVideoNames(filepath.Join(dir, name), depth+1, names)
+			continue
+		}
+		ext := filepath.Ext(name)
+		if _, ok := mediaserver.VideoExtensions[strings.ToLower(ext)]; ok {
+			names[strings.TrimSuffix(name, ext)] = true
+		}
+	}
 }
 
 // sidecarSuffix returns the suffix that marks a file as an episode sidecar.

@@ -135,6 +135,24 @@ func TestRemoveOrphanSidecarsKeepsTvshowNFO(t *testing.T) {
 	}
 }
 
+// TestRemoveOrphanSidecarsKeepsSidecarOfAVideoInASubdirectory: a sidecar
+// whose video is in a subdirectory still belongs to an episode. The sweep
+// must not take it.
+func TestRemoveOrphanSidecarsKeepsSidecarOfAVideoInASubdirectory(t *testing.T) {
+	w, _, downloadDir, _ := legacySetup(t)
+	legacy := filepath.Join(downloadDir, "legacy-chan")
+	nested := filepath.Join(legacy, "Season 2026")
+	writeFileW(t, filepath.Join(nested, "ep.mp4"), "video")
+	nfo := filepath.Join(legacy, "ep.nfo")
+	writeFileW(t, nfo, "<episodedetails><title>T</title></episodedetails>")
+
+	w.removeOrphanSidecarsIn(legacy, nil)
+
+	if _, err := os.Stat(nfo); err != nil {
+		t.Errorf("the nfo of a video in a subdirectory was removed: %v", err)
+	}
+}
+
 // TestSidecarBase: the name of the video a sidecar belongs to.
 func TestSidecarBase(t *testing.T) {
 	cases := map[string]string{
