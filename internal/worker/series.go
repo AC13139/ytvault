@@ -226,8 +226,12 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 	}
 
 	// Serialize per source: parallel downloads of one source would otherwise
-	// race on planning and season renumbering.
-	unlock := w.lockSource(src.ID)
+	// race on planning and season renumbering. The lock is taken with the
+	// context so a cancelled download does not sit in the queue.
+	unlock, err := w.lockSourceCtx(ctx, src.ID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 
 	// Plan across all done siblings of the source — plus the current item,
@@ -304,61 +308,4 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 		w.renumberSeason(opts, src, title, seriesName, target.SeasonKey)
 	}
 	return nil
-}
-
-// renumberSeason re-plans one season at full rank and renames files, thumbs,
-// and NFOs whose episode number changed. Used only when RenumberOnDownload is
-// enabled (decision D2 opt-in).
-func (w *Worker) renumberSeason(opts mediaserver.Options, src models.Source, title, seriesName, seasonKey string) {
-	items := doneOnly(w.store.ListMediaItemsBySource(src.ID))
-	eps := mediaserver.Plan(opts, w.downloadDir, seriesName, planItems(items), extMap(items))
-	byID := map[string]models.MediaItem{}
-	for _, it := range items {
-		byID[it.ID] = it
-	}
-	renamed := 0
-	for _, pe := range eps {
-		if pe.SeasonKey != seasonKey {
-			continue
-		}
-		cur, ok := byID[pe.ItemID]
-		if !ok || cur.FilePath == pe.VideoPath {
-			continue
-		}
-		if cur.FilePath != "" {
-			if _, err := os.Stat(cur.FilePath); err == nil {
-				if err := mediaserver.MoveFile(cur.FilePath, pe.VideoPath); err != nil {
-					log.Printf("worker: renumber move %s: %v", cur.ID, err)
-					continue
-				}
-				if cur.ThumbnailPath != "" {
-					if _, err := os.Stat(cur.ThumbnailPath); err == nil {
-						_ = mediaserver.MoveFile(cur.ThumbnailPath, pe.ThumbPath)
-					}
-				}
-				if cur.NFOPath != "" {
-					if _, err := os.Stat(cur.NFOPath); err == nil {
-						_ = mediaserver.MoveFile(cur.NFOPath, pe.NFOPath)
-					}
-				}
-			}
-		}
-		if opts.WriteNFO {
-			if err := mediaserver.WriteEpisodeNFO(pe.NFOPath, episodeNFO(pe, cur, title)); err != nil {
-				log.Printf("worker: renumber nfo %s: %v", cur.ID, err)
-			}
-		}
-		if err := w.store.UpdateMediaItemLayout(cur.ID, layoutFromEpisode(pe, cur.Title, opts)); err != nil {
-			// State save failed — put the files back where state says they are.
-			if rbErr := mediaserver.MoveFile(pe.VideoPath, cur.FilePath); rbErr != nil {
-				log.Printf("worker: renumber rollback %s: %v", cur.ID, rbErr)
-			}
-			log.Printf("worker: renumber layout %s: %v", cur.ID, err)
-			continue
-		}
-		renamed++
-	}
-	if renamed > 0 {
-		log.Printf("worker: renumbered %d episode(s) in season %s for source %s", renamed, seasonKey, src.ID)
-	}
 }

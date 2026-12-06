@@ -131,6 +131,23 @@ func (s *Store) saveLocked() error {
 	return os.Rename(tmp, s.path)
 }
 
+// CheckWritable verifies that the state file can be saved, without changing
+// anything. A caller that is about to move files uses it to fail before the
+// first move rather than halfway through, when putting things back would need
+// the very writes that are failing.
+func (s *Store) CheckWritable() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked()
+}
+
+// StatePath returns the path of the state file.
+func (s *Store) StatePath() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.path
+}
+
 // ── Sources ──────────────────────────────────────────────────────────────────
 
 func (s *Store) ListSources() []models.Source {
@@ -627,6 +644,7 @@ func (s *Store) UpdateMediaItemStatus(id string, status models.MediaItemStatus, 
 		if item.ID != id {
 			continue
 		}
+		before := *item
 		item.Status = status
 		item.FilePath = filePath
 		item.ErrorMsg = errorMsg
@@ -634,7 +652,13 @@ func (s *Store) UpdateMediaItemStatus(id string, status models.MediaItemStatus, 
 			item.FileSize = fileSize
 		}
 		item.UpdatedAt = time.Now().UTC()
-		return s.saveLocked()
+		if err := s.saveLocked(); err != nil {
+			// The save failed: keep the old row in memory, so the next
+			// successful save does not persist a state the disk never got.
+			*item = before
+			return err
+		}
+		return nil
 	}
 	return fmt.Errorf("media item %s not found", id)
 }
