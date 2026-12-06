@@ -235,6 +235,12 @@ func reorganizeResultShort(result string) string {
 		Skipped  int  `json:"skipped"`
 		Failed   int  `json:"failed"`
 		Sources  int  `json:"sources"`
+		Audit    *struct {
+			DuplicateEpisodeNumbers int `json:"duplicateEpisodeNumbers"`
+			MissingEpisodeNumbers   int `json:"missingEpisodeNumbers"`
+			OrphanNFOs              int `json:"orphanNfos"`
+			UnreadableNFOs          int `json:"unreadableNfos"`
+		} `json:"audit"`
 	}
 	if err := json.Unmarshal([]byte(result), &s); err != nil {
 		return "done"
@@ -243,7 +249,16 @@ func reorganizeResultShort(result string) string {
 	if s.DryRun {
 		label = "preview"
 	}
-	return fmt.Sprintf("%s: %d %s · %d skipped · %d failed", label, s.Migrated, label, s.Skipped, s.Failed)
+	out := fmt.Sprintf("%s: %d %s · %d skipped · %d failed", label, s.Migrated, label, s.Skipped, s.Failed)
+	// The audit counts what a media server would still misread. Without them
+	// the run looks clean while the library is not (Issue #21).
+	if a := s.Audit; a != nil {
+		if findings := a.DuplicateEpisodeNumbers + a.MissingEpisodeNumbers + a.OrphanNFOs + a.UnreadableNFOs; findings > 0 {
+			out += fmt.Sprintf(" · %d duplicate numbers · %d without a number · %d orphan files",
+				a.DuplicateEpisodeNumbers, a.MissingEpisodeNumbers, a.OrphanNFOs)
+		}
+	}
+	return out
 }
 
 // ── Main handler ──────────────────────────────────────────────────────────────
