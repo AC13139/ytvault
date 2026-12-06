@@ -1,8 +1,10 @@
 package mediaserver
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -59,11 +61,14 @@ func MoveFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	// A unique temporary name, created exclusively: a fixed one could be a
+	// symbolic link planted in the media directory, and writing through it
+	// would overwrite an arbitrary file.
+	out, err := os.CreateTemp(filepath.Dir(dst), ".ytvault-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	_, copyErr := io.Copy(out, in)
 	closeErr := out.Close()
 	if copyErr != nil {
@@ -83,6 +88,34 @@ func MoveFile(src, dst string) error {
 		return err
 	}
 	return os.Remove(src)
+}
+
+// MoveFileNoReplace is MoveFile that refuses to displace an existing file.
+// os.Rename — and the copy fallback — silently replaces whatever sits at dst,
+// so a video is only ever moved onto a planned path through here (Issue #21).
+//
+// The check and the move are one step: os.Link fails when the target exists,
+// so there is no window in which something else can take the path between
+// the two.
+func MoveFileNoReplace(src, dst string) error {
+	if _, err := os.Lstat(dst); err == nil {
+		return fmt.Errorf("target already exists: %s", dst)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.Link(src, dst); err == nil {
+		if rmErr := os.Remove(src); rmErr != nil {
+			// The file is at the target; the old name is a leftover.
+			log.Printf("mediaserver: could not remove %s after linking it to %s: %v", src, dst, rmErr)
+		}
+		return nil
+	}
+	// A filesystem without hard links, or a move across devices. The target
+	// is checked again: it may have appeared in the meantime.
+	if _, err := os.Lstat(dst); err == nil {
+		return fmt.Errorf("target already exists: %s", dst)
+	}
+	return MoveFile(src, dst)
 }
 
 func verifySameSize(src, dst string) error {

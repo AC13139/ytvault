@@ -156,6 +156,10 @@ func TestReorganizeEndpointValidation(t *testing.T) {
 	if resp.Task.Type != "reorganize" || resp.Task.Status != models.TaskStatusQueued {
 		t.Fatalf("task wrong: %+v", resp.Task)
 	}
+	// The endpoint runs the task in a goroutine that saves the state file
+	// when it finishes. Let it finish before the test's temp dirs are
+	// removed, or the save can race the cleanup.
+	waitForTask(t, app, resp.Task.ID)
 
 	// Duplicate active task for the same scope → 409. Deterministic: the
 	// blocking task is created via the store and never started, so the
@@ -170,6 +174,20 @@ func TestReorganizeEndpointValidation(t *testing.T) {
 	if w := do(`{"sourceId":"` + src2.ID + `","dryRun":true}`); w.Code != http.StatusConflict {
 		t.Errorf("duplicate → %d, want 409", w.Code)
 	}
+}
+
+// waitForTask blocks until a started task leaves the queued/running states.
+func waitForTask(t *testing.T, app *App, id string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		task, ok := app.store.GetTask(id)
+		if ok && task.Status != models.TaskStatusQueued && task.Status != models.TaskStatusRunning {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("task %s did not finish", id)
 }
 
 // TestSeriesPlanPreview: read-only plan returns episodes without touching disk.

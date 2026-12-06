@@ -22,6 +22,13 @@ var windowsReserved = func() map[string]bool {
 // Windows 260-character limit (season dirs ≤30, series dirs ≤60, files ≤120).
 const maxNameRunes = 120
 
+// maxNameBytes bounds a single path component under the POSIX 255-byte
+// filename limit, leaving headroom for suffixes like ".mp4" and "-thumb.jpg".
+// Rune budgets alone are not enough: a 120-rune CJK title is up to 360 bytes,
+// which made files silently invisible inside Docker/Emby bind mounts
+// (PathTooLongException on directory enumeration, 2026-12-05).
+const maxNameBytes = 240
+
 // SanitizeName makes a user- or YouTube-supplied string safe as a file or
 // directory name on Linux, macOS, Windows, and SMB/NAS shares. Unicode and
 // CJK are preserved; truncation never splits a UTF-8 rune.
@@ -58,6 +65,7 @@ func SanitizeName(name string, maxRunes int) string {
 		maxRunes = maxNameRunes
 	}
 	name = truncateRunes(name, maxRunes)
+	name = truncateBytes(name, maxNameBytes)
 	name = strings.Trim(name, " .")
 
 	if name == "" {
@@ -74,6 +82,22 @@ func truncateRunes(s string, maxRunes int) string {
 	}
 	runes := []rune(s)
 	return string(runes[:maxRunes])
+}
+
+// truncateBytes cuts s to at most maxBytes UTF-8 bytes without splitting a
+// rune. Use for POSIX filename limits, which count bytes, not runes.
+func truncateBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := s[:maxBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut
 }
 
 // SanitizeTitle is SanitizeName with the episode-filename length budget.

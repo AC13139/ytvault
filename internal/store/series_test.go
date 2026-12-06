@@ -1,6 +1,7 @@
 package store
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -181,5 +182,89 @@ func TestListAllMediaItems(t *testing.T) {
 	_, _, _ = s.AddVideoToCollection(b.ID, "v2", "T2", "https://www.youtube.com/watch?v=v2", "", 0, &date, false)
 	if n := len(s.ListAllMediaItems()); n != 2 {
 		t.Errorf("ListAllMediaItems = %d, want 2", n)
+	}
+}
+
+// TestUpdateMediaItemLayoutKeepsRowWhenSaveFails: when the state file cannot
+// be written, the row in memory must keep its old layout. Otherwise the next
+// successful save persists a path that is not on disk, and the episode
+// disappears from the library (Issue #21).
+func TestUpdateMediaItemLayoutKeepsRowWhenSaveFails(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := s.CreateCollection("Show")
+	if err != nil {
+		t.Fatal(err)
+	}
+	date := time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC)
+	item, _, err := s.AddVideoToCollection(src.ID, "vid1", "Ep 1", "https://www.youtube.com/watch?v=vid1", "Chan", 60, &date, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := models.MediaLayout{
+		FilePath: "/dl/old.mp4", NFOPath: "/dl/old.nfo", SeasonKey: "2026",
+		SeasonNumber: 2026, EpisodeNumber: 2026030201, EpisodeTitle: "Ep 1",
+	}
+	if err := s.UpdateMediaItemLayout(item.ID, old); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make the state directory read-only so the save fails.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Skipf("cannot make the state dir read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	newLayout := models.MediaLayout{
+		FilePath: "/dl/new.mp4", NFOPath: "/dl/new.nfo", SeasonKey: "2026",
+		SeasonNumber: 2026, EpisodeNumber: 2026030202, EpisodeTitle: "Ep 1",
+	}
+	if err := s.UpdateMediaItemLayout(item.ID, newLayout); err == nil {
+		t.Fatal("expected the save to fail")
+	}
+
+	got, ok := s.GetMediaItem(item.ID)
+	if !ok {
+		t.Fatal("item lost")
+	}
+	if got.FilePath != old.FilePath || got.NFOPath != old.NFOPath || got.EpisodeNumber != old.EpisodeNumber {
+		t.Errorf("row kept the failed write: %+v, want %+v", got, old)
+	}
+}
+
+// TestUpdateMediaItemStatusKeepsRowWhenSaveFails: the same for the status
+// write, which the worker uses to record a moved file.
+func TestUpdateMediaItemStatusKeepsRowWhenSaveFails(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := s.CreateCollection("Show")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := s.AddVideoToCollection(src.ID, "vid1", "Ep 1", "https://www.youtube.com/watch?v=vid1", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMediaItemStatus(item.ID, models.MediaItemStatusDone, "/dl/old.mp4", "", 100); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Skipf("cannot make the state dir read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if err := s.UpdateMediaItemStatus(item.ID, models.MediaItemStatusDone, "/dl/new.mp4", "", 200); err == nil {
+		t.Fatal("expected the save to fail")
+	}
+	got, _ := s.GetMediaItem(item.ID)
+	if got.FilePath != "/dl/old.mp4" || got.FileSize != 100 {
+		t.Errorf("row kept the failed write: %+v", got)
 	}
 }
