@@ -260,12 +260,13 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 // makes it merge two videos into one entry (Issue #21).
 //
 // Only a sidecar with no video next to it is removed, and never one that the
-// state records as belonging to an item.
+// state records as belonging to an item — of any source, since two sources
+// can share a directory.
 func (w *Worker) removeOrphanSidecars(src models.Source, legacyDirs map[string]bool) {
 	if len(legacyDirs) == 0 {
 		return
 	}
-	keep := w.liveSidecarPaths(src.ID)
+	keep := w.liveSidecarPaths()
 	for dir := range legacyDirs {
 		removed := w.removeOrphanSidecarsIn(dir, keep)
 		if removed > 0 {
@@ -276,12 +277,11 @@ func (w *Worker) removeOrphanSidecars(src models.Source, legacyDirs map[string]b
 	}
 }
 
-// liveSidecarPaths collects the sidecar paths the state still points at, for
-// the items of one source. Those files belong to an episode and are never
-// removed.
-func (w *Worker) liveSidecarPaths(sourceID string) map[string]bool {
+// liveSidecarPaths collects the sidecar paths the state still points at. Those
+// files belong to an episode and are never removed.
+func (w *Worker) liveSidecarPaths() map[string]bool {
 	keep := map[string]bool{}
-	for _, it := range w.store.ListMediaItemsBySource(sourceID) {
+	for _, it := range w.store.ListMediaItems() {
 		if it.NFOPath != "" {
 			keep[it.NFOPath] = true
 		}
@@ -316,7 +316,7 @@ func (w *Worker) removeOrphanSidecarsIn(dir string, keep map[string]bool) int {
 			continue
 		}
 		base, ok := sidecarBase(name)
-		if !ok {
+		if !ok || !isEpisodeSidecar(name) {
 			continue
 		}
 		if videos[base] {
@@ -363,6 +363,13 @@ func sidecarBase(name string) (string, bool) {
 		// name without any extension chain.
 		return strings.TrimSuffix(name, filepath.Ext(name)), true
 	}
+}
+
+// isEpisodeSidecar reports whether a file is the sidecar of an episode. The
+// series-level tvshow.nfo is not one: it describes the series, not an
+// episode, and it must survive the sweep.
+func isEpisodeSidecar(name string) bool {
+	return !strings.EqualFold(name, "tvshow.nfo")
 }
 
 // backfillMetadata probes items that lack an upload date or a description.

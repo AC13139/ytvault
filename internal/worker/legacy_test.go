@@ -91,7 +91,7 @@ func TestRemoveOrphanSidecarsKeepsLiveMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	removed := w.removeOrphanSidecarsIn(legacy, w.liveSidecarPaths(items[0].SourceID))
+	removed := w.removeOrphanSidecarsIn(legacy, w.liveSidecarPaths())
 	if removed != 1 {
 		t.Errorf("removed %d, want 1", removed)
 	}
@@ -118,6 +118,21 @@ func TestRemoveOrphanSidecarsOutsideDownloadDir(t *testing.T) {
 		t.Errorf("a file outside the download dir was removed: %v", err)
 	}
 	_ = downloadDir
+}
+
+// TestRemoveOrphanSidecarsKeepsTvshowNFO: the series-level tvshow.nfo is not
+// an episode sidecar. It must survive the sweep.
+func TestRemoveOrphanSidecarsKeepsTvshowNFO(t *testing.T) {
+	w, _, downloadDir, _ := legacySetup(t)
+	legacy := filepath.Join(downloadDir, "legacy-chan")
+	show := filepath.Join(legacy, "tvshow.nfo")
+	writeFileW(t, show, "<tvshow><title>Show</title></tvshow>")
+
+	w.removeOrphanSidecarsIn(legacy, nil)
+
+	if _, err := os.Stat(show); err != nil {
+		t.Errorf("tvshow.nfo was removed: %v", err)
+	}
 }
 
 // TestSidecarBase: the name of the video a sidecar belongs to.
