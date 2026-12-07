@@ -139,6 +139,7 @@ type MediaItem struct {
 	ThumbnailPath string          `json:"thumbnailPath,omitempty"` // <name>-thumb.jpg
 	NFOPath       string          `json:"nfoPath,omitempty"`       // <name>.nfo
 	ErrorMsg      string          `json:"errorMessage,omitempty"`
+	ErrorCode     string          `json:"errorCode,omitempty"` // what kind of failure it was
 	CreatedAt     time.Time       `json:"createdAt"`
 	UpdatedAt     time.Time       `json:"updatedAt"`
 }

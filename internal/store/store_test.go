@@ -175,8 +175,8 @@ func TestCreateMediaItems_Dedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created != 2 {
-		t.Fatalf("expected 2 created, got %d", created)
+	if len(created) != 2 {
+		t.Fatalf("expected 2 created, got %d", len(created))
 	}
 
 	// Re-inserting the same items should skip all.
@@ -184,8 +184,8 @@ func TestCreateMediaItems_Dedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created != 0 {
-		t.Fatalf("expected 0 created on dedup, got %d", created)
+	if len(created) != 0 {
+		t.Fatalf("expected 0 created on dedup, got %d", len(created))
 	}
 	if got := len(s.ListMediaItemsBySource(src.ID)); got != 2 {
 		t.Fatalf("expected 2 media items, got %d", got)
@@ -199,8 +199,8 @@ func TestCreateMediaItems_Dedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created != 1 {
-		t.Fatalf("expected 1 created, got %d", created)
+	if len(created) != 1 {
+		t.Fatalf("expected 1 created, got %d", len(created))
 	}
 }
 
@@ -217,8 +217,8 @@ func TestCreateDownloadTask_Validation(t *testing.T) {
 	created, err := s.CreateMediaItems([]models.MediaItem{
 		{SourceID: src.ID, VideoID: "vid1", Status: models.MediaItemStatusPending},
 	})
-	if err != nil || created != 1 {
-		t.Fatalf("create media items: err=%v created=%d", err, created)
+	if err != nil || len(created) != 1 {
+		t.Fatalf("create media items: err=%v created=%d", err, len(created))
 	}
 	item := s.ListMediaItemsBySource(src.ID)[0]
 

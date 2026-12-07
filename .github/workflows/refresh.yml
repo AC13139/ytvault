@@ -1,11 +1,15 @@
 name: Refresh Image
 
-# Rebuilds the published image on a schedule so the base images and the
-# yt-dlp build inside it do not go stale.
+# Rebuilds the published image on a schedule so the base images and the Debian
+# packages inside it do not go stale.
 #
 # Dependabot can bump the Dockerfile's FROM lines, but it cannot track the
-# `pip install yt-dlp[default]` step, and the image is otherwise only
-# rebuilt when somebody commits. This job keeps the running image current.
+# `apt-get install` step, and the image is otherwise only rebuilt when
+# somebody commits. This job keeps the running image current.
+#
+# It does NOT move yt-dlp: that one is pinned in the Dockerfile (Issue #5),
+# because yt-dlp's behaviour decides whether a download works at all. A newer
+# yt-dlp arrives through a deliberate bump, not through a weekly rebuild.
 #
 # It only ever moves `:latest`. Tagged releases (vX.Y.Z) are immutable and
 # are built by release.yml from the tag itself.

@@ -763,19 +763,35 @@ func (a *App) handleDownloadMedia(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleDownloadAllPending(w http.ResponseWriter, r *http.Request) {
 	sourceFilter := r.URL.Query().Get("source")
+	allSources := r.URL.Query().Get("all") == "1"
+	if sourceFilter == "" && !allSources {
+		// Queueing every source at once is what got a production session
+		// limited: one click put 212 videos into the queue, and YouTube
+		// answered every one of them with a rate limit (Issue #28).
+		writeError(w, http.StatusBadRequest, "source_required",
+			"choose a source, or pass all=1 to queue every source")
+		return
+	}
 	sources := a.store.ListSources()
 	started := 0
 	total := 0
 
-	// First: retry all failed/missing media items (reset to pending)
+	// First: retry the failed/missing media items (reset to pending).
+	//
+	// A video that is known to be gone is left alone: there is nothing to
+	// retry, and putting it in the queue again only adds requests.
 	for _, src := range sources {
 		if sourceFilter != "" && src.ID != sourceFilter {
 			continue
 		}
 		for _, m := range a.store.ListMediaItemsBySource(src.ID) {
-			if m.Status == models.MediaItemStatusFailed || m.Status == models.MediaItemStatusMissing {
-				_ = a.store.RetryMediaItem(m.ID)
+			if m.Status != models.MediaItemStatusFailed && m.Status != models.MediaItemStatusMissing {
+				continue
 			}
+			if m.ErrorCode == "unavailable" {
+				continue
+			}
+			_ = a.store.RetryMediaItem(m.ID)
 		}
 	}
 

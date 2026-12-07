@@ -612,7 +612,10 @@ func (s *Store) GetMediaItem(id string) (models.MediaItem, bool) {
 
 // CreateMediaItems inserts new media items, skipping any (sourceID, videoID)
 // pairs that already exist. Returns the number of newly created items.
-func (s *Store) CreateMediaItems(items []models.MediaItem) (int, error) {
+// CreateMediaItems adds the items that are not in the state yet and returns
+// them. The caller needs to know which ones were new: the scheduler queues
+// only those for download, not the whole backlog of the source (Issue #28).
+func (s *Store) CreateMediaItems(items []models.MediaItem) ([]models.MediaItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -623,7 +626,7 @@ func (s *Store) CreateMediaItems(items []models.MediaItem) (int, error) {
 	}
 
 	now := time.Now().UTC()
-	created := 0
+	var created []models.MediaItem
 	for _, item := range items {
 		k := key{item.SourceID, item.VideoID}
 		if existing[k] {
@@ -635,10 +638,10 @@ func (s *Store) CreateMediaItems(items []models.MediaItem) (int, error) {
 		s.nextMedia++
 		s.state.MediaItems = append(s.state.MediaItems, item)
 		existing[k] = true
-		created++
+		created = append(created, item)
 	}
-	if created == 0 {
-		return 0, nil
+	if len(created) == 0 {
+		return nil, nil
 	}
 	return created, s.saveLocked()
 }
@@ -646,6 +649,18 @@ func (s *Store) CreateMediaItems(items []models.MediaItem) (int, error) {
 // UpdateMediaItemStatus updates the status, optional filePath, and optional
 // errorMsg of a media item.
 func (s *Store) UpdateMediaItemStatus(id string, status models.MediaItemStatus, filePath, errorMsg string, fileSize int64) error {
+	return s.updateMediaItem(id, status, filePath, "", errorMsg, fileSize)
+}
+
+// UpdateMediaItemFailure marks a media item as failed and records what kind
+// of failure it was. The code is what the UI switches on: a video that is
+// gone needs no action, a rate-limited session does (Issue #6).
+func (s *Store) UpdateMediaItemFailure(id string, status models.MediaItemStatus, filePath, errorCode, errorMsg string) error {
+	return s.updateMediaItem(id, status, filePath, errorCode, errorMsg, 0)
+}
+
+// updateMediaItem writes the fields of a media item and saves the state.
+func (s *Store) updateMediaItem(id string, status models.MediaItemStatus, filePath, errorCode, errorMsg string, fileSize int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.state.MediaItems {
@@ -657,6 +672,7 @@ func (s *Store) UpdateMediaItemStatus(id string, status models.MediaItemStatus, 
 		item.Status = status
 		item.FilePath = filePath
 		item.ErrorMsg = errorMsg
+		item.ErrorCode = errorCode
 		if fileSize > 0 {
 			item.FileSize = fileSize
 		}
@@ -931,12 +947,55 @@ func (s *Store) CreateDownloadTasksForSource(sourceID string) ([]models.Task, er
 		}
 	}
 
+	var wanted []models.MediaItem
+	for _, item := range s.state.MediaItems {
+		if item.SourceID == sourceID {
+			wanted = append(wanted, item)
+		}
+	}
+	return s.createDownloadTasks(wanted, alreadyQueued)
+}
+
+// CreateDownloadTasksForItems queues a download for each of the given media
+// items that is pending and has no active download task.
+//
+// It is how the scheduler queues the videos an index has just found. Queuing
+// the whole pending list of the source instead would put the backlog of the
+// source into the queue as well, and a burst like that is what gets a
+// session limited (Issue #28).
+func (s *Store) CreateDownloadTasksForItems(ids []string) ([]models.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	wanted := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		wanted[id] = true
+	}
+
+	alreadyQueued := make(map[string]bool)
+	for _, task := range s.state.Tasks {
+		if task.Type == "download" &&
+			(task.Status == models.TaskStatusQueued || task.Status == models.TaskStatusRunning) {
+			alreadyQueued[task.EntityID] = true
+		}
+	}
+
+	var items []models.MediaItem
+	for _, item := range s.state.MediaItems {
+		if wanted[item.ID] {
+			items = append(items, item)
+		}
+	}
+	return s.createDownloadTasks(items, alreadyQueued)
+}
+
+// createDownloadTasks queues a download task for every pending item that has
+// none. The store lock is held by the caller.
+func (s *Store) createDownloadTasks(items []models.MediaItem, alreadyQueued map[string]bool) ([]models.Task, error) {
 	now := time.Now().UTC()
 	var tasks []models.Task
-	for _, item := range s.state.MediaItems {
-		if item.SourceID == sourceID &&
-			item.Status == models.MediaItemStatusPending &&
-			!alreadyQueued[item.ID] {
+	for _, item := range items {
+		if item.Status == models.MediaItemStatusPending && !alreadyQueued[item.ID] {
 			task := models.Task{
 				ID:         fmt.Sprintf("task_%d", s.nextTask),
 				Type:       "download",
