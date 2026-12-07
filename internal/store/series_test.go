@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -303,5 +304,38 @@ func TestUpdateMediaItemFailureKeepsTheCode(t *testing.T) {
 	got, _ = s.GetMediaItem(item.ID)
 	if got.ErrorCode != "" {
 		t.Fatalf("the error code survived a success: %q", got.ErrorCode)
+	}
+}
+
+// TestCreateDownloadTasksForItemsOnlyTheGivenOnes: the scheduler queues the
+// videos an index has just found, not the whole pending list of the source.
+// Queueing the backlog as well is what got a session limited (Issue #28).
+func TestCreateDownloadTasksForItemsOnlyTheGivenOnes(t *testing.T) {
+	s := newSeriesTestStore(t)
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for i := 0; i < 3; i++ {
+		vid := fmt.Sprintf("vid%d", i)
+		item, _, err := s.AddVideoToCollection(src.ID, vid, "Title", "https://www.youtube.com/watch?v="+vid, "Chan", 60, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, item.ID)
+	}
+
+	tasks, err := s.CreateDownloadTasksForItems(ids[:2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 2 {
+		t.Fatalf("expected 2 tasks, got %d", len(tasks))
+	}
+	for _, task := range tasks {
+		if task.EntityID == ids[2] {
+			t.Fatal("a task was created for an item that was not in the list")
+		}
 	}
 }

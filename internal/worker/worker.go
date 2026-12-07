@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,6 +33,14 @@ type Worker struct {
 	// two sources organized at the same moment cannot be given the same
 	// one.
 	seriesMu sync.Mutex
+	// lastDownloadAt is when the last download was started. The next one
+	// waits a little: YouTube counts the requests of a session, and a burst
+	// of them is what gets it limited (Issue #28).
+	lastDownloadAt time.Time
+	// rateLimitUntil is when the session may be talked to again. It is set
+	// when YouTube limits the session, and lengthened when it happens again.
+	rateLimitUntil   time.Time
+	rateLimitStrikes int
 }
 
 // New creates a Worker. downloadDir is where video files are saved.
@@ -264,12 +273,21 @@ func (w *Worker) runIndex(task models.Task) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("worker: created %d new media item(s) for source %s", created, src.ID)
+	log.Printf("worker: created %d new media item(s) for source %s", len(created), src.ID)
 
-	// Auto-download: immediately queue and start downloads for new videos.
-	log.Printf("worker: source %s autoDownload=%v created=%d", src.ID, task.AutoDownload, created)
-	if task.AutoDownload && created > 0 {
-		dlTasks, err := w.store.CreateDownloadTasksForSource(src.ID)
+	// Auto-download: queue and start the downloads for the new videos.
+	//
+	// Only the videos this index found are queued. Queueing the whole
+	// pending list of the source would put its backlog into the queue as
+	// well, and a burst like that is what gets a session limited
+	// (Issue #28).
+	log.Printf("worker: source %s autoDownload=%v created=%d", src.ID, task.AutoDownload, len(created))
+	if task.AutoDownload && len(created) > 0 {
+		newIDs := make([]string, 0, len(created))
+		for _, it := range created {
+			newIDs = append(newIDs, it.ID)
+		}
+		dlTasks, err := w.store.CreateDownloadTasksForItems(newIDs)
 		if err != nil {
 			log.Printf("worker: auto-download setup for source %s: %v", src.ID, err)
 			return nil // index itself succeeded
@@ -302,11 +320,36 @@ func (w *Worker) runIndex(task models.Task) error {
 	return nil
 }
 
-func (w *Worker) runDownload(ctx context.Context, task models.Task) error {
+func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) {
+	// A session that YouTube limited is remembered, so that the queue stops
+	// talking to it (Issue #28).
+	defer func() {
+		if isRateLimited(err) {
+			w.noteRateLimit()
+		}
+	}()
+
 	item, ok := w.store.GetMediaItem(task.EntityID)
 	if !ok {
 		return fmt.Errorf("media item %s not found", task.EntityID)
 	}
+
+	// A session that YouTube limited must not be talked to again before it
+	// has cooled down. The queue waits instead of hammering the same block
+	// (Issue #28).
+	if until, paused := w.rateLimitPause(); paused {
+		return &ytdlp.Error{
+			Kind: ytdlp.KindRateLimit,
+			Msg: fmt.Sprintf("YouTube 对这次会话限流了。队列已暂停，%s 之后再继续。",
+				until.Format("2006-01-02 15:04:05")),
+		}
+	}
+	// Pause between two downloads, so the requests of a batch do not
+	// arrive as one burst (Issue #28).
+	if err := w.waitDownloadPause(ctx); err != nil {
+		return err
+	}
+	w.noteDownloadStarted()
 
 	log.Printf("worker: downloading %s — %s", item.VideoID, item.Title)
 	if err := w.store.UpdateMediaItemStatus(item.ID, models.MediaItemStatusDownloading, "", "", 0); err != nil {
@@ -416,4 +459,88 @@ func failureCode(err error) string {
 		}
 	}
 	return "execution_failed"
+}
+
+// downloadPause is the pause between two yt-dlp runs, and downloadPauseJitter
+// the spread around it. YouTube throttles a session by the number of
+// requests it sees; a queue that empties itself in seconds is what got a
+// production session limited for an hour (Issue #28).
+const (
+	downloadPause       = 3 * time.Second
+	downloadPauseJitter = 2 * time.Second
+)
+
+// rateLimitCooldown is how long the session is left alone after YouTube
+// limits it, and rateLimitCooldownMax the longest pause. The limit lasts "up
+// to an hour"; the first pause is shorter, so one bad minute does not stall
+// the queue for an hour, and a repeated hit lengthens it.
+const (
+	rateLimitCooldown    = 10 * time.Minute
+	rateLimitCooldownMax = 60 * time.Minute
+)
+
+// waitDownloadPause waits until the previous download is old enough for the
+// next one to start.
+func (w *Worker) waitDownloadPause(ctx context.Context) error {
+	w.mu.Lock()
+	last := w.lastDownloadAt
+	w.mu.Unlock()
+	if last.IsZero() {
+		return nil
+	}
+	wait := downloadPause + time.Duration(rand.Int63n(int64(downloadPauseJitter))) - time.Since(last)
+	if wait <= 0 {
+		return nil
+	}
+	select {
+	case <-time.After(wait):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// noteDownloadStarted records that a download is starting.
+func (w *Worker) noteDownloadStarted() {
+	w.mu.Lock()
+	w.lastDownloadAt = time.Now()
+	w.mu.Unlock()
+}
+
+// noteRateLimit records that YouTube limited the session and lengthens the
+// pause. Talking to a limited session only extends the block.
+func (w *Worker) noteRateLimit() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.rateLimitStrikes++
+	pause := rateLimitCooldown
+	for i := 1; i < w.rateLimitStrikes && pause < rateLimitCooldownMax; i++ {
+		pause *= 2
+	}
+	if pause > rateLimitCooldownMax {
+		pause = rateLimitCooldownMax
+	}
+	w.rateLimitUntil = time.Now().Add(pause)
+	log.Printf("worker: youtube limited the session; the queue waits %s (until %s)",
+		pause, w.rateLimitUntil.Format("2006-01-02 15:04:05"))
+}
+
+// rateLimitPause reports whether the session is still cooling down, and
+// until when.
+func (w *Worker) rateLimitPause() (time.Time, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.rateLimitUntil.IsZero() || time.Now().After(w.rateLimitUntil) {
+		return time.Time{}, false
+	}
+	return w.rateLimitUntil, true
+}
+
+// isRateLimited reports whether a failure is YouTube limiting the session.
+func isRateLimited(err error) bool {
+	var yerr *ytdlp.Error
+	if !errors.As(err, &yerr) {
+		return false
+	}
+	return yerr.Kind == ytdlp.KindRateLimit
 }

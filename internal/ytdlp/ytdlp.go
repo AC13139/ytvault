@@ -73,6 +73,11 @@ func HasLoginCookies(cookiesFile string) bool {
 	return false
 }
 
+// downloadRequestPause is the pause yt-dlp takes between two video
+// requests. YouTube throttles a session by the number of requests it sees,
+// and a burst of them is what gets it limited for an hour (Issue #28).
+const downloadRequestPause = "3"
+
 // downloadArgs returns baseArgs plus download-specific flags.
 // Uses default player client (less likely to trigger captcha than web).
 // Trims trailing whitespace from metadata fields to prevent filesystem issues.
@@ -86,6 +91,11 @@ func downloadArgs() []string {
 		// mediaserver reorganize step clamps final names precisely via
 		// SanitizeName — this only protects the raw download directory.
 		"--trim-filenames", "80",
+		// Pause between video requests. YouTube counts the requests of a
+		// session, and a burst of them is what gets the session limited for
+		// an hour (Issue #28). The pause is inside one yt-dlp run; the
+		// worker adds another one between runs.
+		"--sleep-requests", downloadRequestPause,
 	)
 	return args
 }

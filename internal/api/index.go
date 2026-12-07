@@ -1895,7 +1895,10 @@ async function downloadMedia(mediaId){
 }
 async function downloadAll(){
   const filter=sessionStorage.getItem('mediaFilter')||'';
-  const qs=filter?'?source='+encodeURIComponent(filter):'';
+  // Without a filter this queues every source, and a burst like that is
+  // what gets a YouTube session limited (Issue #28) — so it is confirmed.
+  let qs=filter?'?source='+encodeURIComponent(filter):'?all=1';
+  if(!filter&&!confirm('Queue the downloads of every source? A large batch can get the YouTube session rate-limited.'))return;
   const res=await fetch('/api/v1/media/download-all-pending'+qs,{method:'POST'});
   const data=await res.json();
   if(res.ok||res.status===202){
