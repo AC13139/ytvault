@@ -1,0 +1,163 @@
+package ytdlp
+
+import (
+	"strings"
+)
+
+// Kind classifies a yt-dlp failure.
+//
+// The caller has to tell a video that is gone from a session that was
+// rate-limited: the first is a fact and needs no action, the second clears
+// by itself and the queue should simply wait (Issue #6).
+type Kind string
+
+const (
+	// KindUnknown is a failure that matches nothing else.
+	KindUnknown Kind = "unknown"
+	// KindRateLimit is YouTube throttling the session.
+	KindRateLimit Kind = "rate_limited"
+	// KindBotCheck is the player API refusing the request.
+	KindBotCheck Kind = "bot_check"
+	// KindAgeGate is a video that needs an age-verified session.
+	KindAgeGate Kind = "age_gate"
+	// KindCaptcha is a captcha challenge.
+	KindCaptcha Kind = "captcha"
+	// KindAuth is a request that needs a login.
+	KindAuth Kind = "auth_required"
+	// KindUnavail is a video that is private, deleted or members-only.
+	KindUnavail Kind = "unavailable"
+	// KindInternal is yt-dlp breaking on its own.
+	KindInternal Kind = "extractor_internal"
+	// KindNetwork is a connection that failed.
+	KindNetwork Kind = "network"
+)
+
+// Error is a yt-dlp failure with a classification and a message for the user.
+type Error struct {
+	// Kind says what kind of failure this was.
+	Kind Kind
+	// Msg is the sentence the user is shown.
+	Msg string
+	// Stderr is what yt-dlp said, truncated.
+	Stderr string
+	// Err is the underlying failure.
+	Err error
+}
+
+// Error returns the message for the user, with yt-dlp's own words after it.
+func (e *Error) Error() string {
+	if e.Stderr == "" {
+		return e.Msg
+	}
+	return e.Msg + " | " + e.Stderr
+}
+
+// Unwrap gives the underlying failure.
+func (e *Error) Unwrap() error { return e.Err }
+
+// maxStderrInMessage bounds how much of yt-dlp's output goes into the
+// message a user sees. The full text stays in the log.
+const maxStderrInMessage = 300
+
+// Classify maps the output of a failed yt-dlp run to a Kind.
+//
+// The order matters. "Video unavailable. ... The current session has been
+// rate-limited by YouTube" carries both an unavailability and a rate limit,
+// and the rate limit is the one that matters — it clears by itself. The
+// same goes for "Sign in to confirm you're not a bot", which also contains
+// "Sign in".
+func Classify(stderr string) Kind {
+	s := strings.ToLower(stderr)
+	switch {
+	case contains(s, "rate-limited by youtube", "http error 429"):
+		return KindRateLimit
+	case contains(s, "not a bot"):
+		return KindBotCheck
+	case contains(s, "confirm your age", "age-restricted", "age restricted"):
+		return KindAgeGate
+	case contains(s, "captcha"):
+		return KindCaptcha
+	case contains(s, "private video", "members-only", "video unavailable", "this video is unavailable"):
+		return KindUnavail
+	case contains(s, "login required", "sign in to confirm", "cookies"):
+		return KindAuth
+	case contains(s, "cannot access local variable", "unboundlocalerror",
+		"attributeerror", "nameerror", "keyerror", "traceback (most recent call last)"):
+		return KindInternal
+	case contains(s, "timed out", "connection reset", "connection aborted",
+		"connection refused", "http error 5", "temporary failure in name resolution"):
+		return KindNetwork
+	}
+	return KindUnknown
+}
+
+// contains reports whether s holds any of the needles.
+func contains(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// kindMessage is the sentence the user is shown for each kind.
+var kindMessage = map[Kind]string{
+	KindRateLimit: "YouTube 对这次会话限流了，最多持续一小时。队列会先停下，等冷却结束再继续。",
+	KindBotCheck:  "YouTube 拒绝了这次下载（机器人检测）。会话或出口 IP 被标记了：请重新导出 cookies，或等限流冷却后再试。",
+	KindAgeGate:   "这个视频有年龄限制，当前 cookies 没有通过年龄验证。",
+	KindCaptcha:   "YouTube 出了验证码：换一份 cookies 或稍后再试。",
+	KindAuth:      "YouTube 要求登录，请检查 cookies。",
+	KindUnavail:   "这个视频已经不可用（私有 / 已删除 / 会员专属）。",
+	KindInternal:  "yt-dlp 自身报错，不是这个视频的问题。",
+	KindNetwork:   "网络错误。",
+	KindUnknown:   "下载失败。",
+}
+
+// Message returns the sentence for a kind.
+func Message(kind Kind) string {
+	if m, ok := kindMessage[kind]; ok {
+		return m
+	}
+	return kindMessage[KindUnknown]
+}
+
+// NewError builds a classified error from what yt-dlp printed.
+func NewError(kind Kind, stderr string, err error) *Error {
+	return &Error{
+		Kind:   kind,
+		Msg:    Message(kind),
+		Stderr: truncateStderr(stderr),
+		Err:    err,
+	}
+}
+
+// truncateStderr keeps the first lines of yt-dlp's output, short enough for a
+// message a user reads.
+func truncateStderr(stderr string) string {
+	stderr = strings.TrimSpace(stderr)
+	if len(stderr) > maxStderrInMessage {
+		return stderr[:maxStderrInMessage] + "…"
+	}
+	return stderr
+}
+
+// fallbackClient returns the player client to try when the first attempt
+// failed, or an empty string when a second attempt would not help.
+//
+// The web client is deliberately not among them: it needs YouTube's JS
+// challenge to be solved first, and without a JavaScript runtime it dies
+// with an internal error ("cannot access local variable 'new_player_ytcfg'")
+// that hides the real reason (Issue #29).
+func fallbackClient(kind Kind) string {
+	switch kind {
+	case KindAgeGate:
+		// The age gate is a session property; the mweb client asks for the
+		// page differently and often gets past it.
+		return "mweb"
+	case KindCaptcha:
+		// The tv client does not go through the web player's challenge.
+		return "tv_embedded"
+	}
+	return ""
+}

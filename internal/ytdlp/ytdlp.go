@@ -2,6 +2,7 @@
 package ytdlp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -30,8 +31,15 @@ func cookiesPath() string {
 }
 
 // baseArgs returns common yt-dlp arguments (JS runtime, cookies).
+//
+// The JavaScript runtime is not hardcoded to node: yt-dlp needs a runtime it
+// considers supported to solve YouTube's JS challenge, and Debian's node v20
+// is reported as "unsupported" — every provider then shows up as unavailable
+// and the web player client dies with an internal error (Issue #29). The
+// image ships Deno, which yt-dlp finds on its own; node stays enabled as a
+// fallback for machines that have a version it supports.
 func baseArgs() []string {
-	args := []string{"--js-runtimes", "node"}
+	args := []string{"--js-runtimes", "deno", "--js-runtimes", "node"}
 	if cp := cookiesPath(); cp != "" {
 		args = append(args, "--cookies", cp)
 	}
@@ -136,13 +144,6 @@ func (p probeResult) bestPosterURL() string {
 		return p.Thumbnail
 	}
 	return ""
-}
-
-func truncErr(s string) string {
-	if len(s) > 100 {
-		return s[:100] + "…"
-	}
-	return s
 }
 
 func (p probeResult) channelName() string {
@@ -513,9 +514,13 @@ func indexWithDateFilter(url, dateAfter string) (string, string, []VideoInfo, er
 // filenameTemplate and videoFormat can be empty to use defaults.
 // Returns the path of the downloaded file.
 //
-// Uses a two-attempt strategy: first with the default player client (less
-// likely to trigger captcha), then with player_client=web as fallback for
-// age-restricted videos or captcha failures.
+// The arguments are built once and a second attempt only swaps the player
+// client: the two attempts must leave the same file name behind, or a retry
+// would produce a second file for the same video.
+//
+// Which second attempt is made depends on what the first one said. A
+// session that was rate-limited is not retried at once — the queue waits
+// (Issue #28) — and neither is a video that is simply gone.
 func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoFormat string) (string, error) {
 	// The URL is a positional argument to yt-dlp. A value starting with
 	// "-" would be parsed as an option instead of a URL.
@@ -541,40 +546,49 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 		videoURL,
 	}
 
-	// Attempt 1: default player client (android/ios — lower captcha risk)
-	args1 := append(downloadArgs(), commonArgs...)
-	cmd := exec.CommandContext(ctx, "yt-dlp", args1...)
-	out, err := cmd.Output()
-	if err != nil {
-		stderr1 := ""
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			stderr1 = strings.TrimSpace(string(exitErr.Stderr))
+	// The arguments are the same for both attempts; only the player client
+	// differs. Building them once keeps the file name rules identical.
+	argsFor := func(client string) []string {
+		args := downloadArgs()
+		if client != "" {
+			args = append(args, "--extractor-args", "youtube:player_client="+client)
 		}
-		// If captcha or age-restricted, retry with web player client only
-		if strings.Contains(stderr1, "captcha") || strings.Contains(stderr1, "age-restricted") || strings.Contains(stderr1, "confirm your age") || strings.Contains(stderr1, "Sign in") {
-			log.Printf("ytdlp: first attempt failed (%s), retrying with web player client", truncErr(stderr1))
-			args2 := append(baseArgs(),
-				"--extractor-args", "youtube:player_client=web",
-				"--replace-in-metadata", "uploader,channel", "\\s+$", "",
-			)
-			args2 = append(args2, commonArgs...)
-			cmd2 := exec.CommandContext(ctx, "yt-dlp", args2...)
-			out2, err2 := cmd2.Output()
-			if err2 != nil {
-				if exitErr2, ok := err2.(*exec.ExitError); ok {
-					return "", fmt.Errorf("yt-dlp: %s", strings.TrimSpace(string(exitErr2.Stderr)))
-				}
-				return "", fmt.Errorf("yt-dlp exec: %w", err2)
-			}
-			out = out2
-		} else {
-			if stderr1 != "" {
-				return "", fmt.Errorf("yt-dlp: %s", stderr1)
-			}
-			return "", fmt.Errorf("yt-dlp exec: %w", err)
-		}
+		return append(args, commonArgs...)
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+
+	out, stderr, err := runYTDLP(ctx, argsFor(""))
+	if err == nil {
+		return printedPath(out)
+	}
+
+	kind := Classify(stderr)
+	client := fallbackClient(kind)
+	if client == "" {
+		return "", NewError(kind, stderr, err)
+	}
+
+	log.Printf("ytdlp: %s, retrying with player client %s", kind, client)
+	out, stderr, err = runYTDLP(ctx, argsFor(client))
+	if err != nil {
+		return "", NewError(Classify(stderr), stderr, err)
+	}
+	return printedPath(out)
+}
+
+// runYTDLP runs yt-dlp and returns its output, its error output, and the
+// failure when there was one.
+func runYTDLP(ctx context.Context, args []string) (stdout, stderr string, err error) {
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+// printedPath returns the file path yt-dlp printed after the download.
+func printedPath(out string) (string, error) {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		if line := strings.TrimSpace(lines[i]); line != "" {
 			return line, nil

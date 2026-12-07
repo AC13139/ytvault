@@ -268,3 +268,40 @@ func TestUpdateMediaItemStatusKeepsRowWhenSaveFails(t *testing.T) {
 		t.Errorf("row kept the failed write: %+v", got)
 	}
 }
+
+// TestUpdateMediaItemFailureKeepsTheCode: the code says what kind of
+// failure it was, so a video that is gone can be told apart from a session
+// that was rate-limited (Issue #6).
+func TestUpdateMediaItemFailureKeepsTheCode(t *testing.T) {
+	s := newSeriesTestStore(t)
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := s.AddVideoToCollection(src.ID, "vid1", "Title", "https://www.youtube.com/watch?v=vid1", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMediaItemFailure(item.ID, models.MediaItemStatusFailed, "", "rate_limited", "YouTube 对这次会话限流了。"); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := s.GetMediaItem(item.ID)
+	if !ok {
+		t.Fatal("item lost")
+	}
+	if got.ErrorCode != "rate_limited" {
+		t.Fatalf("error code = %q", got.ErrorCode)
+	}
+	if got.ErrorMsg == "" {
+		t.Fatal("error message is empty")
+	}
+
+	// A success clears the code again.
+	if err := s.UpdateMediaItemStatus(item.ID, models.MediaItemStatusDone, "/downloads/ep.mp4", "", 12); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetMediaItem(item.ID)
+	if got.ErrorCode != "" {
+		t.Fatalf("the error code survived a success: %q", got.ErrorCode)
+	}
+}

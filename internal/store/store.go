@@ -646,6 +646,18 @@ func (s *Store) CreateMediaItems(items []models.MediaItem) (int, error) {
 // UpdateMediaItemStatus updates the status, optional filePath, and optional
 // errorMsg of a media item.
 func (s *Store) UpdateMediaItemStatus(id string, status models.MediaItemStatus, filePath, errorMsg string, fileSize int64) error {
+	return s.updateMediaItem(id, status, filePath, "", errorMsg, fileSize)
+}
+
+// UpdateMediaItemFailure marks a media item as failed and records what kind
+// of failure it was. The code is what the UI switches on: a video that is
+// gone needs no action, a rate-limited session does (Issue #6).
+func (s *Store) UpdateMediaItemFailure(id string, status models.MediaItemStatus, filePath, errorCode, errorMsg string) error {
+	return s.updateMediaItem(id, status, filePath, errorCode, errorMsg, 0)
+}
+
+// updateMediaItem writes the fields of a media item and saves the state.
+func (s *Store) updateMediaItem(id string, status models.MediaItemStatus, filePath, errorCode, errorMsg string, fileSize int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.state.MediaItems {
@@ -657,6 +669,7 @@ func (s *Store) UpdateMediaItemStatus(id string, status models.MediaItemStatus, 
 		item.Status = status
 		item.FilePath = filePath
 		item.ErrorMsg = errorMsg
+		item.ErrorCode = errorCode
 		if fileSize > 0 {
 			item.FileSize = fileSize
 		}

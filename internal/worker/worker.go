@@ -3,6 +3,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -385,4 +386,34 @@ func downloadPoster(url, destPath string) error {
 	}
 	f.Close()
 	return os.Rename(tmp, destPath)
+}
+
+// failureCode says what kind of failure it was.
+//
+// The codes exist so that a video that is gone can be told apart from a
+// session that was rate-limited: the first needs no action, the second
+// clears by itself and the queue should wait (Issue #6).
+func failureCode(err error) string {
+	var yerr *ytdlp.Error
+	if errors.As(err, &yerr) {
+		switch yerr.Kind {
+		case ytdlp.KindRateLimit:
+			return "rate_limited"
+		case ytdlp.KindBotCheck:
+			return "bot_check"
+		case ytdlp.KindAgeGate:
+			return "age_gate"
+		case ytdlp.KindCaptcha:
+			return "captcha"
+		case ytdlp.KindAuth:
+			return "auth_required"
+		case ytdlp.KindUnavail:
+			return "unavailable"
+		case ytdlp.KindInternal:
+			return "extractor_internal"
+		case ytdlp.KindNetwork:
+			return "network"
+		}
+	}
+	return "execution_failed"
 }
