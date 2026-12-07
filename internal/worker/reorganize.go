@@ -336,7 +336,7 @@ func (w *Worker) removeOrphanSidecarsIn(dir string, keep map[string]bool) int {
 	if err != nil {
 		return 0
 	}
-	videos := videoNamesBelow(dir)
+	videos := mediaserver.VideoIndex(dir)[dir]
 
 	removed := 0
 	for _, e := range entries {
@@ -368,40 +368,6 @@ func (w *Worker) removeOrphanSidecarsIn(dir string, keep map[string]bool) int {
 	return removed
 }
 
-// videoNamesBelow collects the names of the videos in a directory and in the
-// directories below it. A sidecar whose video is in a subdirectory still
-// belongs to an episode, so the sweep must not take it.
-func videoNamesBelow(dir string) map[string]bool {
-	names := map[string]bool{}
-	collectVideoNames(dir, 0, names)
-	return names
-}
-
-// maxSidecarSearchDepth bounds how far below a directory the sweep looks for
-// the video a sidecar belongs to.
-const maxSidecarSearchDepth = 4
-
-func collectVideoNames(dir string, depth int, names map[string]bool) {
-	if depth > maxSidecarSearchDepth {
-		return
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() {
-			collectVideoNames(filepath.Join(dir, name), depth+1, names)
-			continue
-		}
-		ext := filepath.Ext(name)
-		if _, ok := mediaserver.VideoExtensions[strings.ToLower(ext)]; ok {
-			names[strings.TrimSuffix(name, ext)] = true
-		}
-	}
-}
-
 // sidecarSuffix returns the suffix that marks a file as an episode sidecar.
 func sidecarSuffix(name string) string {
 	switch {
@@ -429,10 +395,10 @@ func sidecarBase(name string) (string, bool) {
 }
 
 // isEpisodeSidecar reports whether a file is the sidecar of an episode. The
-// series-level tvshow.nfo is not one: it describes the series, not an
-// episode, and it must survive the sweep.
+// series-level tvshow.nfo and the season.nfo are not: they describe the
+// series and the season, not an episode, and they must survive the sweep.
 func isEpisodeSidecar(name string) bool {
-	return !strings.EqualFold(name, "tvshow.nfo")
+	return !strings.EqualFold(name, "tvshow.nfo") && !strings.EqualFold(name, "season.nfo")
 }
 
 // backfillMetadata probes items that lack an upload date or a description.
