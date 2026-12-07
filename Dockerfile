@@ -25,6 +25,24 @@ CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
 # `no-cache-filters: runtime`.
 FROM python:3.15-slim AS runtime
 
+# The architecture the image is built for: it picks the Deno binary.
+ARG TARGETARCH
+
+# yt-dlp is pinned. Its behaviour decides whether a download works at all, and
+# an unpinned install changes with every rebuild (Issue #5). The build asserts
+# the version it got, so a surprising resolution fails here and not in
+# production.
+ARG YTDLP_VERSION=2026.12.06
+
+# Deno is the JavaScript runtime yt-dlp needs to solve YouTube's JS challenge.
+# Without a usable one, yt-dlp reports every runtime as "unsupported" and the
+# web player client dies with "cannot access local variable 'new_player_ytcfg'"
+# (Issue #29). The digests are the ones the upstream release publishes; the
+# binary is ~96 MB, the archive ~40 MB.
+ARG DENO_VERSION=2.9.8
+ARG DENO_SHA256_AMD64=e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609
+ARG DENO_SHA256_ARM64=d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905
+
 # ffmpeg: needed by yt-dlp to merge bestvideo+bestaudio streams
 #
 # Why this layer must never be served from the build cache: BuildKit keys a
@@ -43,8 +61,25 @@ FROM python:3.15-slim AS runtime
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg wget nodejs && \
-    pip install --no-cache-dir "yt-dlp[default]" && \
+    apt-get install -y --no-install-recommends ffmpeg wget nodejs unzip && \
+    pip install --no-cache-dir "yt-dlp[default]==${YTDLP_VERSION}" && \
+    if [ "$(yt-dlp --version)" != "${YTDLP_VERSION}" ]; then \
+        echo "ERROR: yt-dlp is not ${YTDLP_VERSION}." >&2; \
+        echo "       The version is pinned so that a download works the same way on every" >&2; \
+        echo "       machine. Refusing to build an image with another version." >&2; \
+        exit 1; \
+    fi && \
+    case "${TARGETARCH}" in \
+        amd64) deno_asset=deno-x86_64-unknown-linux-gnu.zip; deno_sha="${DENO_SHA256_AMD64}" ;; \
+        arm64) deno_asset=deno-aarch64-unknown-linux-gnu.zip; deno_sha="${DENO_SHA256_ARM64}" ;; \
+        *) echo "ERROR: no Deno build for architecture ${TARGETARCH}." >&2; exit 1 ;; \
+    esac && \
+    wget -q -O /tmp/deno.zip "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/${deno_asset}" && \
+    echo "${deno_sha}  /tmp/deno.zip" | sha256sum -c - && \
+    unzip -p /tmp/deno.zip deno > /usr/local/bin/deno && \
+    chmod 0755 /usr/local/bin/deno && \
+    rm -f /tmp/deno.zip && \
+    deno --version && \
     ffmpeg_version="$(dpkg-query -W -f='${Version}' ffmpeg)" && \
     ffmpeg_upstream="${ffmpeg_version#*:}" && \
     if ! dpkg --compare-versions "$ffmpeg_upstream" ge '7.1.6'; then \

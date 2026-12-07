@@ -254,6 +254,43 @@ All settings are environment variables:
 
 ---
 
+## Pinned Build Dependencies
+
+The image carries two dependencies whose version decides whether a download
+works at all. Both are pinned in the `Dockerfile`, and the build asserts them:
+
+| Dependency | Pinned as | Why it is pinned |
+|---|---|---|
+| `yt-dlp` | `ARG YTDLP_VERSION` | Its behaviour decides whether YouTube lets a download through. An unpinned install changes with every rebuild, so "it worked yesterday" cannot be reproduced |
+| `Deno` | `ARG DENO_VERSION` + `ARG DENO_SHA256_AMD64` / `ARG DENO_SHA256_ARM64` | The JavaScript runtime yt-dlp needs to solve YouTube's JS challenge. Without one, every runtime is reported as *unsupported* and the web player client dies with `cannot access local variable 'new_player_ytcfg'` |
+
+The build fails when the installed yt-dlp is not the pinned version, or when
+the Deno archive does not match its digest.
+
+**Upgrading either of them** is a deliberate step, not a side effect of a
+rebuild:
+
+1. Open a pull request that changes the `ARG` in the `Dockerfile` (and the
+   digests, from the upstream release).
+2. The build's assertions prove the image carries exactly that version.
+3. Run the checks below before merging.
+4. Note the old → new version in the release notes.
+
+**Checks to run before merging a bump:**
+
+```bash
+# the versions the image actually carries
+docker compose exec ytvault yt-dlp --version
+docker compose exec ytvault deno --version
+
+# yt-dlp must find a usable JS challenge provider ("deno (available)")
+docker compose exec ytvault yt-dlp --verbose --skip-download \
+    "https://www.youtube.com/watch?v=<id>" 2>&1 \
+  | grep -E "JS runtimes|JS Challenge Providers|PO Token Providers"
+```
+
+---
+
 ## CLI Usage
 
 ```bash
