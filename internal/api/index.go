@@ -230,12 +230,13 @@ func buildActionsCell(sourceID string, kind models.SourceKind, hasSchedule bool,
 // one-line summary for the Tasks table.
 func reorganizeResultShort(result string) string {
 	var s struct {
-		DryRun   bool `json:"dryRun"`
-		Migrated int  `json:"migrated"`
-		Skipped  int  `json:"skipped"`
-		Failed   int  `json:"failed"`
-		Sources  int  `json:"sources"`
-		Audit    *struct {
+		DryRun     bool `json:"dryRun"`
+		Migrated   int  `json:"migrated"`
+		Skipped    int  `json:"skipped"`
+		Failed     int  `json:"failed"`
+		Renumbered int  `json:"renumbered"`
+		Sources    int  `json:"sources"`
+		Audit      *struct {
 			DuplicateEpisodeNumbers int `json:"duplicateEpisodeNumbers"`
 			MissingEpisodeNumbers   int `json:"missingEpisodeNumbers"`
 			OrphanNFOs              int `json:"orphanNfos"`
@@ -250,6 +251,11 @@ func reorganizeResultShort(result string) string {
 		label = "preview"
 	}
 	out := fmt.Sprintf("%s: %d %s · %d skipped · %d failed", label, s.Migrated, label, s.Skipped, s.Failed)
+	// An episode that took another number is worth saying out loud: the
+	// number it had is claimed by another file (Issue #21).
+	if s.Renumbered > 0 {
+		out += fmt.Sprintf(" · %d renumbered", s.Renumbered)
+	}
 	// The audit counts what a media server would still misread. Without them
 	// the run looks clean while the library is not (Issue #21).
 	if a := s.Audit; a != nil {

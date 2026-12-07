@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -279,5 +280,15 @@ func TestReorganizePreviewEndpoint(t *testing.T) {
 	}
 	if len(resp.Previews) != 1 || !resp.Previews[0].Enabled || resp.Previews[0].WouldMove != 1 {
 		t.Fatalf("preview wrong: %+v", resp.Previews)
+	}
+}
+
+// TestReorganizeResultShortShowsRenumbered: an episode that took another
+// number is visible in the one-line summary of the run.
+func TestReorganizeResultShortShowsRenumbered(t *testing.T) {
+	result := `{"dryRun":false,"migrated":3,"skipped":0,"failed":0,"renumbered":1,"renumberDetails":["Ep: episode 2026030201 → 2026030202 (2026030201 is claimed by other.nfo)"]}`
+	out := reorganizeResultShort(result)
+	if !strings.Contains(out, "1 renumbered") {
+		t.Fatalf("the summary does not mention the renumber: %q", out)
 	}
 }
