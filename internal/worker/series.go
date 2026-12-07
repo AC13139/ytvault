@@ -33,11 +33,6 @@ func PlanItems(items []models.MediaItem) []mediaserver.Item { return planItems(i
 // ExtMap collects known file extensions per item.
 func ExtMap(items []models.MediaItem) map[string]string { return extMap(items) }
 
-// ResolveSeriesName returns the unique series directory name for a source.
-func (w *Worker) ResolveSeriesName(src models.Source, title string) string {
-	return w.resolveSeriesName(src, title)
-}
-
 // ResolveSeriesDir returns the series directory a source uses: the one
 // frozen on its first layout, or the name it would get now.
 func (w *Worker) ResolveSeriesDir(src models.Source, title string) string {
@@ -362,6 +357,9 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 				log.Printf("worker: could not put the previous file back: %v", rbErr)
 			}
 		}
+		// The item must not stay in "downloading": the task failed, and
+		// the reason belongs to the item the user can retry.
+		_ = w.store.UpdateMediaItemStatus(item.ID, models.MediaItemStatusFailed, item.FilePath, err.Error(), 0)
 		return err
 	}
 
