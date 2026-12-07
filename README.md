@@ -243,6 +243,7 @@ All settings are environment variables:
 | `YTVAULT_COOKIES_PATH` | `/data/cookies.txt` | Path to cookies file |
 | `YTVAULT_AUTH_USER` | *(unset)* | HTTP Basic auth user. Requires `YTVAULT_AUTH_PASSWORD` too |
 | `YTVAULT_AUTH_PASSWORD` | *(unset)* | HTTP Basic auth password. Requires `YTVAULT_AUTH_USER` too |
+| `YTVAULT_POT_PROVIDER_URL` | *(unset)* | A PO token provider, e.g. `http://bgutil:4416`. Optional — see below |
 
 **CLI:**
 
@@ -251,6 +252,43 @@ All settings are environment variables:
 | `YTVAULT_API` | `http://127.0.0.1:8080` | API base URL |
 | `YTVAULT_AUTH_USER` | *(unset)* | Username for HTTP Basic auth |
 | `YTVAULT_AUTH_PASSWORD` | *(unset)* | Password for HTTP Basic auth |
+
+---
+
+## PO Token Provider (optional)
+
+YouTube's player API asks for a **PO token** before it hands out a video.
+Without one, every download ends in
+
+```
+ERROR: [youtube] <id>: Sign in to confirm you're not a bot.
+```
+
+which is not a problem with the cookies: the session is authenticated, the
+player API is not. yt-dlp cannot get the token by itself — its own way of
+doing so needs the web player client, which is blocked by the same check.
+
+A **PO token provider** is a small service that does it. It is optional:
+without one the app behaves exactly as before, and nothing is added to the
+image's behaviour. When one is configured and answers, the app points
+yt-dlp at it.
+
+```yaml
+services:
+  api:
+    image: ac13139/ytvault:1.2.5
+    environment:
+      YTVAULT_POT_PROVIDER_URL: http://bgutil:4416
+    # ...
+
+  bgutil:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+    restart: unless-stopped
+```
+
+The app checks the provider when it starts and again before a download (at
+most every five minutes). A provider that does not answer is ignored: the
+downloads carry on without a token, and the log says so.
 
 ---
 

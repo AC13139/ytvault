@@ -43,6 +43,9 @@ func baseArgs() []string {
 	if cp := cookiesPath(); cp != "" {
 		args = append(args, "--cookies", cp)
 	}
+	// A PO token provider, when one is configured and answers. Without one
+	// this adds nothing and yt-dlp behaves exactly as before (Issue #29).
+	args = append(args, potProviderArgs()...)
 	return args
 }
 
