@@ -44,7 +44,11 @@ type AuditReport struct {
 func AuditSeriesDir(dir string) (AuditReport, error) {
 	var rep AuditReport
 	uses := map[[2]int]int{}
-	if err := auditDir(dir, "", &rep, uses); err != nil {
+	// The same index the sidecar sweep uses: a sidecar whose video lives in
+	// a subdirectory belongs to an episode, and the audit must not report
+	// it as an orphan the sweep would keep (Issue #21).
+	videos := VideoIndex(dir)
+	if err := auditDir(dir, "", &rep, uses, videos); err != nil {
 		return AuditReport{}, err
 	}
 
@@ -69,18 +73,12 @@ func AuditSeriesDir(dir string) (AuditReport, error) {
 // auditDir inspects dir and the series directories below it. rel is dir's
 // path relative to the audited root. Only a failure to read the root itself
 // is returned as an error; a directory that cannot be read is reported.
-func auditDir(dir, rel string, rep *AuditReport, uses map[[2]int]int) error {
+func auditDir(dir, rel string, rep *AuditReport, uses map[[2]int]int, videos map[string]map[string]bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 
-	videos := map[string]bool{}
-	for _, e := range entries {
-		if !e.IsDir() && VideoExtensions[strings.ToLower(filepath.Ext(e.Name()))] {
-			videos[strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))] = true
-		}
-	}
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() || !strings.HasSuffix(strings.ToLower(name), ".nfo") {
@@ -103,7 +101,7 @@ func auditDir(dir, rel string, rep *AuditReport, uses map[[2]int]int) error {
 		default:
 			continue
 		}
-		if !videos[strings.TrimSuffix(name, filepath.Ext(name))] {
+		if !videos[dir][strings.TrimSuffix(name, filepath.Ext(name))] {
 			rep.Orphans = append(rep.Orphans, path+" has no video")
 		}
 		season, episode, ok := decodeEpisodeNumbers(data)
@@ -122,7 +120,7 @@ func auditDir(dir, rel string, rep *AuditReport, uses map[[2]int]int) error {
 		if _, err := os.Stat(filepath.Join(sub, "tvshow.nfo")); err == nil {
 			continue // a different series
 		}
-		if err := auditDir(sub, subRel, rep, uses); err != nil {
+		if err := auditDir(sub, subRel, rep, uses, videos); err != nil {
 			rep.Unreadable = append(rep.Unreadable, subRel+" could not be read")
 		}
 	}
