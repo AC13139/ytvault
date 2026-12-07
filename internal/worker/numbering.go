@@ -102,7 +102,7 @@ func (c *seasonClaims) videoNames(dir string) map[string]bool {
 	if names, ok := c.videos[dir]; ok {
 		return names
 	}
-	names := videoNamesBelow(dir)
+	names := mediaserver.VideoIndex(dir)[dir]
 	c.videos[dir] = names
 	return names
 }
