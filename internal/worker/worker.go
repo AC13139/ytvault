@@ -191,7 +191,7 @@ func (w *Worker) execute(ctx context.Context, task models.Task) {
 	}
 
 	if execErr != nil {
-		code := "execution_failed"
+		code := failureCode(execErr)
 		if ctx.Err() != nil {
 			code = "cancelled"
 			execErr = fmt.Errorf("task cancelled by user")
@@ -385,7 +385,7 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	filePath, err := ytdlp.Download(ctx, item.URL, w.downloadDir, tmpl, cfg.VideoFormat)
 	if err != nil {
 		dlErr := fmt.Errorf("download %s: %w", item.URL, err)
-		_ = w.store.UpdateMediaItemStatus(item.ID, models.MediaItemStatusFailed, "", dlErr.Error(), 0)
+		_ = w.store.UpdateMediaItemFailure(item.ID, models.MediaItemStatusFailed, "", failureCode(dlErr), dlErr.Error())
 		return dlErr
 	}
 
