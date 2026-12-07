@@ -54,6 +54,8 @@ func TestSeasonClaimsFindsTheNumbers(t *testing.T) {
 	dir := t.TempDir()
 	writeNFO(t, filepath.Join(dir, "a.nfo"), 1, 5, "vidA")
 	writeNFO(t, filepath.Join(dir, "b.nfo"), 1, 7, "vidB")
+	writeFileW(t, filepath.Join(dir, "a.mp4"), "video")
+	writeFileW(t, filepath.Join(dir, "b.mp4"), "video")
 	// A file that is not episode metadata claims nothing.
 	if err := os.WriteFile(filepath.Join(dir, "tvshow.nfo"), []byte("<tvshow><title>Show</title></tvshow>"), 0o644); err != nil {
 		t.Fatal(err)
@@ -79,6 +81,8 @@ func TestSeasonClaimsLeavesTheItemItsOwn(t *testing.T) {
 	own := filepath.Join(dir, "a.nfo")
 	writeNFO(t, own, 1, 5, "vidA")
 	writeNFO(t, filepath.Join(dir, "b.nfo"), 1, 7, "vidB")
+	writeFileW(t, filepath.Join(dir, "a.mp4"), "video")
+	writeFileW(t, filepath.Join(dir, "b.mp4"), "video")
 
 	claims := newSeasonClaims()
 	got := claims.claims(dir, models.MediaItem{ID: "m1", VideoID: "vidA", NFOPath: own}, 1)
@@ -184,7 +188,9 @@ func TestReorganizeDoesNotDuplicateAnEpisodeNumber(t *testing.T) {
 	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// A foreign file claims the number the plan gives to the first episode.
+	// Another source has an episode in the same season directory, and it
+	// claims the number the plan gives to the first episode.
+	writeFileW(t, filepath.Join(seasonDir, "foreign.mp4"), "video")
 	writeNFO(t, filepath.Join(seasonDir, "foreign.nfo"), 2026, 2026030201, "vidForeign")
 
 	summary := runReorganizeNow(t, w, items[0].SourceID, false)
@@ -215,5 +221,92 @@ func TestReorganizeDoesNotDuplicateAnEpisodeNumber(t *testing.T) {
 		if count > 1 {
 			t.Fatalf("%d NFOs claim episode %d", count, number)
 		}
+	}
+}
+
+// TestReorganizeKeepsTheNumberOfALeftover: an NFO whose video is gone is a
+// leftover the audit reports. It must not push a real episode to another
+// number: the episode would move back and forth as the leftover comes and
+// goes.
+func TestReorganizeKeepsTheNumberOfALeftover(t *testing.T) {
+	w, s, downloadDir, items := setupSeriesWorker(t, 1)
+	seasonDir := filepath.Join(downloadDir, "Series", "My Show", "Season 2026")
+	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A leftover without a video, claiming the number of the episode.
+	writeNFO(t, filepath.Join(seasonDir, "leftover.nfo"), 2026, 2026030201, "vidGone")
+
+	summary := runReorganizeNow(t, w, items[0].SourceID, false)
+	if summary.Renumbered != 0 {
+		t.Fatalf("a leftover pushed the episode to another number: %+v", summary)
+	}
+	got, ok := s.GetMediaItem(items[0].ID)
+	if !ok {
+		t.Fatal("item lost")
+	}
+	if got.EpisodeNumber != 2026030201 {
+		t.Fatalf("the episode number changed: %d", got.EpisodeNumber)
+	}
+}
+
+// TestReorganizeIsIdempotentAfterARenumber: an episode that took another
+// number is placed under that number. A second run must find it there and
+// leave it alone, instead of moving it again.
+func TestReorganizeIsIdempotentAfterARenumber(t *testing.T) {
+	w, s, downloadDir, items := setupSeriesWorker(t, 1)
+	seasonDir := filepath.Join(downloadDir, "Series", "My Show", "Season 2026")
+	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFileW(t, filepath.Join(seasonDir, "foreign.mp4"), "video")
+	writeNFO(t, filepath.Join(seasonDir, "foreign.nfo"), 2026, 2026030201, "vidForeign")
+
+	first := runReorganizeNow(t, w, items[0].SourceID, false)
+	if first.Failed != 0 || first.Renumbered != 1 {
+		t.Fatalf("first run: %+v", first)
+	}
+	got, _ := s.GetMediaItem(items[0].ID)
+	path := got.FilePath
+
+	second := runReorganizeNow(t, w, items[0].SourceID, false)
+	if second.Failed != 0 {
+		t.Fatalf("second run failed: %+v", second)
+	}
+	after, _ := s.GetMediaItem(items[0].ID)
+	if after.FilePath != path {
+		t.Fatalf("the episode moved again: %s became %s", path, after.FilePath)
+	}
+	if after.EpisodeNumber != got.EpisodeNumber {
+		t.Fatalf("the episode number changed again: %d became %d", got.EpisodeNumber, after.EpisodeNumber)
+	}
+}
+
+// TestReorganizeRewritesAnNFOWithAnotherNumber: an NFO that carries
+// another number — written by a media server, or left over from an earlier
+// number — is rewritten with the planned one.
+func TestReorganizeRewritesAnNFOWithAnotherNumber(t *testing.T) {
+	w, s, _, items := setupSeriesWorker(t, 1)
+	if summary := runReorganizeNow(t, w, items[0].SourceID, false); summary.Failed != 0 {
+		t.Fatalf("first run: %+v", summary)
+	}
+	got, _ := s.GetMediaItem(items[0].ID)
+
+	// A media server rewrites the NFO with a number of its own.
+	writeNFO(t, got.NFOPath, got.SeasonNumber, got.EpisodeNumber+7, "")
+
+	summary := runReorganizeNow(t, w, items[0].SourceID, false)
+	if summary.Failed != 0 {
+		t.Fatalf("second run: %+v", summary)
+	}
+	if summary.Repaired != 1 {
+		t.Fatalf("the NFO was not rewritten: %+v", summary)
+	}
+	meta, err := mediaserver.ReadEpisodeMeta(got.NFOPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !meta.HasNumbers || meta.Episode != got.EpisodeNumber {
+		t.Fatalf("the NFO carries another number: %+v", meta)
 	}
 }

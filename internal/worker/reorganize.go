@@ -228,16 +228,14 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 			summary.addSkip(fmt.Sprintf("%s: source file missing (%s)", it.Title, live.FilePath))
 			continue
 		}
-		// Idempotency: already at the planned path. Only its NFO can still
-		// need attention.
-		if live.FilePath == ep.VideoPath {
-			w.repairEpisodeNFO(live, ep, opts, title, task.DryRun, summary)
-			continue
-		}
 		// The number must not be one another file in this season already
 		// claims: two files that claim the same (season, episode) are
 		// merged by a media server into one entry with two versions
 		// (Issue #21).
+		//
+		// The number is settled before the path is compared with the one
+		// the item has: an episode that took another number is placed under
+		// that number, and a second run must find it there.
 		reserved := map[int]bool{}
 		for _, other := range eps {
 			if other.ItemID == ep.ItemID || other.SeasonKey != ep.SeasonKey {
@@ -251,6 +249,12 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 				it.Title, previous, ep.EpisodeNumber, previous, filepath.Base(claimed[previous])))
 		}
 
+		// Idempotency: already at the planned path. Only its NFO can still
+		// need attention.
+		if live.FilePath == ep.VideoPath {
+			w.repairEpisodeNFO(live, ep, opts, title, task.DryRun, summary)
+			continue
+		}
 		if task.DryRun {
 			summary.Migrated++
 			continue
@@ -533,8 +537,11 @@ func (w *Worker) rollbackEpisode(target mediaserver.Episode, live models.MediaIt
 func (w *Worker) repairEpisodeNFO(live models.MediaItem, ep mediaserver.Episode, opts mediaserver.Options, title string, dryRun bool, summary *reorganizeSummary) {
 	usable := samePath(live.NFOPath, ep.NFOPath)
 	if usable {
-		_, _, ok, err := mediaserver.ReadEpisodeNumbers(ep.NFOPath)
-		usable = err == nil && ok
+		// The numbers must be the planned ones: an NFO that carries another
+		// number — written by a media server, or left over from an earlier
+		// number the episode had — is rewritten.
+		season, episode, ok, err := mediaserver.ReadEpisodeNumbers(ep.NFOPath)
+		usable = err == nil && ok && season == ep.SeasonNumber && episode == ep.EpisodeNumber
 	}
 	if !opts.WriteNFO || dryRun || usable {
 		summary.addSkip(fmt.Sprintf("%s: already organized", live.Title))

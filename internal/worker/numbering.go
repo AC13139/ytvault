@@ -15,6 +15,11 @@ type nfoClaim struct {
 	path     string
 	uniqueID string
 	season   int
+	// hasVideo tells whether the video this NFO describes is still there.
+	// A claim without a video is a leftover, not a conflict: it must not
+	// push a real episode to another number, and it is reported by the
+	// audit instead.
+	hasVideo bool
 }
 
 // seasonClaims reads the episode numbers the NFOs of a season directory
@@ -22,10 +27,12 @@ type nfoClaim struct {
 // episodes would otherwise be read over and over for every episode.
 type seasonClaims struct {
 	byDir map[string]map[int]nfoClaim
+	// videos caches the video names of a directory and the ones below it.
+	videos map[string]map[string]bool
 }
 
 func newSeasonClaims() *seasonClaims {
-	return &seasonClaims{byDir: map[string]map[int]nfoClaim{}}
+	return &seasonClaims{byDir: map[string]map[int]nfoClaim{}, videos: map[string]map[string]bool{}}
 }
 
 // claims returns the episode numbers of the season that another file
@@ -38,6 +45,13 @@ func (c *seasonClaims) claims(dir string, item models.MediaItem, season int) map
 		if claim.season != season {
 			// A different season is a different episode: its number says
 			// nothing about this one.
+			continue
+		}
+		if !claim.hasVideo {
+			// The video this NFO describes is gone. It is a leftover the
+			// audit reports, not a conflict: moving a real episode to
+			// another number because of a leftover would only make the
+			// episode move back and forth.
 			continue
 		}
 		if item.NFOPath != "" && samePath(claim.path, item.NFOPath) {
@@ -57,6 +71,7 @@ func (c *seasonClaims) read(dir string) map[int]nfoClaim {
 		return claims
 	}
 	claims := map[int]nfoClaim{}
+	videos := c.videoNames(dir)
 	entries, err := os.ReadDir(dir)
 	if err == nil {
 		for _, e := range entries {
@@ -69,11 +84,37 @@ func (c *seasonClaims) read(dir string) map[int]nfoClaim {
 			if err != nil || !meta.HasNumbers {
 				continue
 			}
-			claims[meta.Episode] = nfoClaim{path: path, uniqueID: meta.UniqueID, season: meta.Season}
+			claims[meta.Episode] = nfoClaim{
+				path:     path,
+				uniqueID: meta.UniqueID,
+				season:   meta.Season,
+				hasVideo: videos[sidecarBaseName(name)],
+			}
 		}
 	}
 	c.byDir[dir] = claims
 	return claims
+}
+
+// videoNames returns the names of the videos in a directory and in the
+// directories below it.
+func (c *seasonClaims) videoNames(dir string) map[string]bool {
+	if names, ok := c.videos[dir]; ok {
+		return names
+	}
+	names := videoNamesBelow(dir)
+	c.videos[dir] = names
+	return names
+}
+
+// sidecarBaseName returns the name a video of this NFO may have, without
+// the extension chain.
+func sidecarBaseName(name string) string {
+	base := strings.TrimSuffix(name, filepath.Ext(name))
+	if shorter := strings.TrimSuffix(base, filepath.Ext(base)); shorter != base && shorter != "" {
+		return shorter
+	}
+	return base
 }
 
 // add records that an episode now claims a number in a directory.
@@ -83,7 +124,7 @@ func (c *seasonClaims) add(dir string, season, number int, uniqueID string) {
 		claims = map[int]nfoClaim{}
 		c.byDir[dir] = claims
 	}
-	claims[number] = nfoClaim{path: "", uniqueID: uniqueID, season: season}
+	claims[number] = nfoClaim{path: "", uniqueID: uniqueID, season: season, hasVideo: true}
 }
 
 // freeEpisodeNumber returns an episode number that no other file in the
