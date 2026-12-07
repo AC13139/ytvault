@@ -188,6 +188,21 @@ func (w *Worker) writeSeriesRoot(seriesDir string, src models.Source, title stri
 	}
 }
 
+// moveOwnFileAside moves an item's own file out of the way when the plan
+// puts the new download at the path the old file already has. It returns the
+// path the old file was moved to, or an empty string when there was nothing
+// to move.
+func moveOwnFileAside(item models.MediaItem, target mediaserver.Episode, staging string) (string, error) {
+	if item.FilePath == "" || !samePath(item.FilePath, target.VideoPath) {
+		return "", nil
+	}
+	aside := filepath.Join(staging, "previous"+filepath.Ext(item.FilePath))
+	if err := mediaserver.MoveFileNoReplace(item.FilePath, aside); err != nil {
+		return "", fmt.Errorf("move the previous file aside: %w", err)
+	}
+	return aside, nil
+}
+
 // runDownloadSeries is the series-mode download pipeline: probe missing
 // metadata → plan → download to staging → finalize (dir → video → thumb →
 // nfo) → write back layout → optional season renumber.
@@ -285,8 +300,21 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 		target = mediaserver.LocalizeEpisode(target, ext, " ["+item.VideoID+"]")
 	}
 
+	// A re-download of an item that already has its file at the planned
+	// path: the old file is moved aside so the new one can take its place.
+	// It is put back when the new one cannot be placed.
+	aside, err := moveOwnFileAside(item, target, staging)
+	if err != nil {
+		return err
+	}
+
 	fetchThumb := func() error { return mediaserver.FetchVideoThumbnail(ctx, item.VideoID, target.ThumbPath) }
 	if err := mediaserver.FinalizeEpisode(target, staged, episodeNFO(target, item, title), opts, fetchThumb); err != nil {
+		if aside != "" {
+			if rbErr := mediaserver.MoveFile(aside, item.FilePath); rbErr != nil {
+				log.Printf("worker: could not put the previous file back: %v", rbErr)
+			}
+		}
 		return err
 	}
 
