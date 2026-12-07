@@ -50,13 +50,18 @@ func (w *Worker) ResolveSeriesDir(src models.Source, title string) string {
 // take over its directory, and the two sets of episodes would end up in one
 // season with the same numbers (Issue #21).
 func (w *Worker) ensureSeriesDir(src models.Source, title string) string {
-	if src.SeriesDir != "" {
-		return src.SeriesDir
-	}
 	// One source at a time: two sources organized at the same moment must
 	// not both be given the same name.
 	w.seriesMu.Lock()
 	defer w.seriesMu.Unlock()
+	// The source is read again: another path may have frozen the name in
+	// the meantime, and a frozen name never changes.
+	if fresh, ok := w.store.GetSource(src.ID); ok && fresh.SeriesDir != "" {
+		return fresh.SeriesDir
+	}
+	if src.SeriesDir != "" {
+		return src.SeriesDir
+	}
 	name := w.resolveSeriesName(src, title)
 	if err := w.store.UpdateSourceSeriesDir(src.ID, name); err != nil {
 		log.Printf("worker: freeze series dir for %s: %v", src.ID, err)

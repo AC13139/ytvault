@@ -129,3 +129,30 @@ func TestEnsureSeriesDirIsFrozen(t *testing.T) {
 		t.Fatalf("the frozen directory is not used for the preview: %q", got)
 	}
 }
+
+// TestEnsureSeriesDirKeepsANameFrozenElsewhere: a path that froze the name
+// first owns it. A second path must not freeze it again under a name that
+// the sources of the moment suggest.
+func TestEnsureSeriesDirKeepsANameFrozenElsewhere(t *testing.T) {
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+
+	src, err := s.CreateCollection("My Show")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The name is frozen by another path.
+	if err := s.UpdateSourceSeriesDir(src.ID, "My Show [frozen]"); err != nil {
+		t.Fatal(err)
+	}
+	// A caller that still holds the old source, without the frozen name.
+	stale, _ := s.GetSource(src.ID)
+	stale.SeriesDir = ""
+
+	if got := w.ensureSeriesDir(stale, "My Show"); got != "My Show [frozen]" {
+		t.Fatalf("the frozen name was replaced: %q", got)
+	}
+}
