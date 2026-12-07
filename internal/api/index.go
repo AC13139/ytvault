@@ -586,15 +586,29 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		statusCell := statusBadge(string(t.Status))
 		if t.Status == models.TaskStatusFailed {
 			errMsg := html.EscapeString(t.ErrorMessage)
-			statusCell += fmt.Sprintf(
-				` <span title="%s — click to copy" style="cursor:pointer;font-size:11px;color:var(--danger-text);text-decoration:underline dotted" onclick="copyText(this.title.split(' — ')[0])">details</span>`,
-				errMsg,
-			)
-			if strings.Contains(t.ErrorMessage, "Sign in to confirm") {
-				statusCell += ` <a href="#cookies" onclick="showTab('cookies')" style="color:#60a5fa;font-size:11px">→ Cookies</a>`
+			// A video that is gone and a session that was rate-limited are
+			// not failures of the app: they are shown in the muted colour.
+			detailStyle := "cursor:pointer;font-size:11px;color:var(--danger-text);text-decoration:underline dotted"
+			switch t.ErrorCode {
+			case "unavailable", "rate_limited":
+				detailStyle = "cursor:pointer;font-size:11px;color:var(--text-secondary);text-decoration:underline dotted"
 			}
-			if strings.Contains(t.ErrorMessage, "verify your age") || strings.Contains(t.ErrorMessage, "age") {
+			statusCell += fmt.Sprintf(
+				` <span title="%s — click to copy" style="%s" onclick="copyText(this.title.split(' — ')[0])">details</span>`,
+				errMsg,
+				detailStyle,
+			)
+			// The code says what kind of failure it was, so the hint does
+			// not have to be dug out of the message (Issue #6).
+			switch t.ErrorCode {
+			case "bot_check", "auth_required":
+				statusCell += ` <a href="#cookies" onclick="showTab('cookies')" style="color:#60a5fa;font-size:11px">→ Cookies</a>`
+			case "age_gate":
 				statusCell += ` <span class="src-meta" style="font-size:11px" title="Verify your age at myaccount.google.com/birthday, then re-export cookies">age-restricted</span>`
+			case "rate_limited":
+				statusCell += ` <span class="src-meta" style="font-size:11px" title="YouTube limited this session. The queue waits for it to cool down.">rate-limited</span>`
+			case "unavailable":
+				statusCell += ` <span class="src-meta" style="font-size:11px" title="The video is gone: private, deleted or members-only. There is nothing to retry.">unavailable</span>`
 			}
 		}
 		createdAt := t.CreatedAt.UTC().Format("2006-01-02 15:04")
@@ -1881,7 +1895,10 @@ async function downloadMedia(mediaId){
 }
 async function downloadAll(){
   const filter=sessionStorage.getItem('mediaFilter')||'';
-  const qs=filter?'?source='+encodeURIComponent(filter):'';
+  // Without a filter this queues every source, and a burst like that is
+  // what gets a YouTube session limited (Issue #28) — so it is confirmed.
+  let qs=filter?'?source='+encodeURIComponent(filter):'?all=1';
+  if(!filter&&!confirm('Queue the downloads of every source? A large batch can get the YouTube session rate-limited.'))return;
   const res=await fetch('/api/v1/media/download-all-pending'+qs,{method:'POST'});
   const data=await res.json();
   if(res.ok||res.status===202){

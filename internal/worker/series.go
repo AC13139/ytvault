@@ -335,7 +335,7 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 	staged, err := ytdlp.Download(ctx, item.URL, staging, "%(id)s.%(ext)s", cfg.VideoFormat)
 	if err != nil {
 		dlErr := fmt.Errorf("download %s: %w", item.URL, err)
-		_ = w.store.UpdateMediaItemStatus(item.ID, models.MediaItemStatusFailed, "", dlErr.Error(), 0)
+		_ = w.store.UpdateMediaItemFailure(item.ID, models.MediaItemStatusFailed, "", failureCode(dlErr), dlErr.Error())
 		return dlErr
 	}
 
@@ -364,7 +364,7 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 		}
 		// The item must not stay in "downloading": the task failed, and
 		// the reason belongs to the item the user can retry.
-		_ = w.store.UpdateMediaItemStatus(item.ID, models.MediaItemStatusFailed, item.FilePath, err.Error(), 0)
+		_ = w.store.UpdateMediaItemFailure(item.ID, models.MediaItemStatusFailed, item.FilePath, failureCode(err), err.Error())
 		return err
 	}
 

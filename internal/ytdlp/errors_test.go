@@ -1,0 +1,202 @@
+package ytdlp
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestClassify: the stderr of a failed yt-dlp run says what kind of failure
+// it was. The order matters: a message can carry more than one of them.
+func TestClassify(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+		want   Kind
+	}{
+		{"rate limit", "ERROR: [youtube] X: Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour.", KindRateLimit},
+		{"http 429", "ERROR: unable to download: HTTP Error 429: Too Many Requests", KindRateLimit},
+		{"bot check", "ERROR: [youtube] X: Sign in to confirm you’re not a bot. This helps protect our community.", KindBotCheck},
+		{"bot check ascii apostrophe", "ERROR: [youtube] X: Sign in to confirm you're not a bot.", KindBotCheck},
+		{"age gate", "ERROR: [youtube] X: Sign in to confirm your age. This video may be inappropriate for some users.", KindAgeGate},
+		{"age restricted", "ERROR: [youtube] X: This video is age-restricted.", KindAgeGate},
+		{"captcha", "ERROR: [youtube] X: This video is protected by a captcha.", KindCaptcha},
+		{"private", "ERROR: [youtube] X: Private video. Sign in if you've been granted access.", KindUnavail},
+		{"unavailable", "ERROR: [youtube] X: Video unavailable. This video is no longer available.", KindUnavail},
+		{"members only", "ERROR: [youtube] X: Join this channel to get access to members-only content.", KindUnavail},
+		{"login required", "ERROR: [youtube] X: Sign in to confirm you’re not a bot. Use --cookies for the authentication.", KindBotCheck},
+		{"internal error", "ERROR: cannot access local variable 'new_player_ytcfg' where it is not associated with a value\nTraceback (most recent call last):", KindInternal},
+		{"attribute error", "ERROR: UnboundLocalError: local variable referenced before assignment", KindInternal},
+		{"network", "ERROR: unable to download video data: <urlopen error timed out>", KindNetwork},
+		{"connection reset", "ERROR: unable to download: Connection reset by peer", KindNetwork},
+		{"unknown", "ERROR: something else entirely", KindUnknown},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Classify(c.stderr); got != c.want {
+				t.Fatalf("Classify(%q) = %q, want %q", c.stderr, got, c.want)
+			}
+		})
+	}
+}
+
+// TestClassifyPrefersTheRateLimitOverUnavailability: the production
+// message carried both, and the rate limit is the one that clears by
+// itself.
+func TestClassifyPrefersTheRateLimitOverUnavailability(t *testing.T) {
+	stderr := "ERROR: [youtube] X: Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour."
+	if got := Classify(stderr); got != KindRateLimit {
+		t.Fatalf("Classify = %q, want %q", got, KindRateLimit)
+	}
+}
+
+// TestFallbackClient: only the failures where another player client helps
+// get a second attempt. The web client is not among them: it needs the JS
+// challenge solved and dies with an internal error when it is not.
+func TestFallbackClient(t *testing.T) {
+	cases := map[Kind]string{
+		KindAgeGate:   "mweb",
+		KindCaptcha:   "tv_embedded",
+		KindBotCheck:  "",
+		KindRateLimit: "",
+		KindUnavail:   "",
+		KindAuth:      "",
+		KindInternal:  "",
+		KindNetwork:   "",
+		KindUnknown:   "",
+	}
+	for kind, want := range cases {
+		if got := fallbackClient(kind); got != want {
+			t.Errorf("fallbackClient(%q) = %q, want %q", kind, got, want)
+		}
+	}
+}
+
+// fakeYTDLP puts a fake yt-dlp at the front of PATH. It records its
+// arguments and fails with the given stderr.
+func fakeYTDLP(t *testing.T, stderr string) string {
+	t.Helper()
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	script := "#!/bin/sh\n" +
+		"{ printf 'CALL'; for a in \"$@\"; do printf '\\t%s' \"$a\"; done; printf '\\n'; } >> \"$FAKE_YTDLP_ARGS\"\n" +
+		"if [ -n \"$FAKE_YTDLP_STDERR\" ]; then echo \"$FAKE_YTDLP_STDERR\" >&2; exit 1; fi\n" +
+		"echo /downloads/Show/ep.mp4\n"
+	path := filepath.Join(dir, "yt-dlp")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_YTDLP_ARGS", argsFile)
+	t.Setenv("FAKE_YTDLP_STDERR", stderr)
+	return argsFile
+}
+
+// recordedArgs reads the arguments the fake yt-dlp was called with.
+func recordedArgs(t *testing.T, path string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	var calls [][]string
+	for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		calls = append(calls, fields[1:])
+	}
+	return calls
+}
+
+// TestDownloadDoesNotRetryABotCheck: every player client shares the same
+// blocked session, so a second attempt only adds pressure.
+func TestDownloadDoesNotRetryABotCheck(t *testing.T) {
+	argsFile := fakeYTDLP(t, "ERROR: [youtube] X: Sign in to confirm you're not a bot.")
+
+	_, err := Download(t.Context(), "https://www.youtube.com/watch?v=abc", t.TempDir(), "", "")
+	if err == nil {
+		t.Fatal("the download should have failed")
+	}
+	var yerr *Error
+	if !errors.As(err, &yerr) {
+		t.Fatalf("the failure is not a classified error: %v", err)
+	}
+	if yerr.Kind != KindBotCheck {
+		t.Fatalf("kind = %q, want %q", yerr.Kind, KindBotCheck)
+	}
+	if calls := recordedArgs(t, argsFile); len(calls) != 1 {
+		t.Fatalf("yt-dlp was called %d times, want 1", len(calls))
+	}
+	for _, call := range recordedArgs(t, argsFile) {
+		if strings.Contains(strings.Join(call, " "), "player_client=web") {
+			t.Fatalf("the web client was used: %v", call)
+		}
+	}
+}
+
+// TestDownloadRetriesAnAgeGateWithTheSameArguments: the second attempt
+// must use the same template and the same file name rules, or it would
+// leave a second file for the same video.
+func TestDownloadRetriesAnAgeGateWithTheSameArguments(t *testing.T) {
+	argsFile := fakeYTDLP(t, "ERROR: [youtube] X: Sign in to confirm your age.")
+
+	_, err := Download(t.Context(), "https://www.youtube.com/watch?v=abc", t.TempDir(), "out/%(id)s.%(ext)s", "")
+	if err == nil {
+		t.Fatal("the download should have failed")
+	}
+	var yerr *Error
+	if !errors.As(err, &yerr) {
+		t.Fatalf("the failure is not a classified error: %v", err)
+	}
+	if yerr.Kind != KindAgeGate {
+		t.Fatalf("kind = %q, want %q", yerr.Kind, KindAgeGate)
+	}
+	calls := recordedArgs(t, argsFile)
+	if len(calls) != 2 {
+		t.Fatalf("yt-dlp was called %d times, want 2", len(calls))
+	}
+	if !strings.Contains(strings.Join(calls[1], " "), "player_client=mweb") {
+		t.Fatalf("the second attempt did not use the mweb client: %v", calls[1])
+	}
+	for i, call := range calls {
+		joined := strings.Join(call, " ")
+		if !strings.Contains(joined, "--trim-filenames") {
+			t.Errorf("attempt %d lost --trim-filenames: %v", i, call)
+		}
+		if !strings.Contains(joined, "out/%(id)s.%(ext)s") {
+			t.Errorf("attempt %d lost the output template: %v", i, call)
+		}
+	}
+}
+
+// TestDownloadReturnsThePathOnSuccess: the fake succeeds when it has no
+// stderr to print.
+func TestDownloadReturnsThePathOnSuccess(t *testing.T) {
+	fakeYTDLP(t, "")
+
+	path, err := Download(t.Context(), "https://www.youtube.com/watch?v=abc", t.TempDir(), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "/downloads/Show/ep.mp4" {
+		t.Fatalf("path = %q", path)
+	}
+}
+
+// TestBaseArgsEnablesDeno: yt-dlp reports Debian's node v20 as
+// unsupported, so Deno — the runtime the image ships — is enabled
+// explicitly. Node stays enabled as a fallback for machines that have a
+// version yt-dlp supports.
+func TestBaseArgsEnablesDeno(t *testing.T) {
+	joined := strings.Join(baseArgs(), " ")
+	if !strings.Contains(joined, "--js-runtimes deno") {
+		t.Fatalf("deno is not enabled as a JavaScript runtime: %s", joined)
+	}
+}
