@@ -77,6 +77,13 @@ func DateEpisodeNumber(t time.Time, seq int) int {
 	return base*1000 + (seq - 99)
 }
 
+// EpisodeBaseName renders the file base name of an episode. It is exported
+// so a caller that changes an episode's number can render the name that goes
+// with it.
+func EpisodeBaseName(opts Options, rawTitle string, ep Episode) string {
+	return episodeFileBase(opts.EpisodeFileFormat, rawTitle, ep)
+}
+
 // episodeFileBase renders the naming template into a file base (no extension).
 func episodeFileBase(format, rawTitle string, ep Episode) string {
 	titleBudget := maxNameRunes

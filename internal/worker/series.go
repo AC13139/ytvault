@@ -308,6 +308,22 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 		}
 		ep.EpisodeNumber = mediaserver.AppendEpisodeNumber(opts, w.downloadDir, seriesName, planItems(planInput), organized, item.ID)
 	}
+	// The number must not be one another file in this season already
+	// claims: two files that claim the same (season, episode) are merged by
+	// a media server into one entry with two versions (Issue #21).
+	reserved := map[int]bool{}
+	for _, other := range eps {
+		if other.ItemID == item.ID || other.SeasonKey != ep.SeasonKey {
+			continue
+		}
+		reserved[other.EpisodeNumber] = true
+	}
+	claims := newSeasonClaims()
+	if previous, changed := applyFreeNumber(opts, ep, item, item.UploadDate, claims.claims(ep.Dir, item, ep.SeasonNumber), reserved); changed {
+		log.Printf("worker: %s takes episode number %d instead of %d: %d is claimed by another file",
+			item.Title, ep.EpisodeNumber, previous, previous)
+	}
+
 	*ep = mediaserver.LocalizeEpisode(*ep, filepath.Ext(ep.VideoPath), "")
 
 	// Download to a private staging dir, then finalize atomically.

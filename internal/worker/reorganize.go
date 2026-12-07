@@ -21,15 +21,19 @@ import (
 // rendered by the Tasks UI: migrated / skipped / failed counters plus capped
 // detail lists.
 type reorganizeSummary struct {
-	DryRun         bool             `json:"dryRun"`
-	Sources        int              `json:"sources"`
-	Migrated       int              `json:"migrated"`
-	Repaired       int              `json:"repaired,omitempty"`
-	Skipped        int              `json:"skipped"`
-	Failed         int              `json:"failed"`
-	SkippedDetails []string         `json:"skippedDetails,omitempty"`
-	FailureDetails []string         `json:"failureDetails,omitempty"`
-	Audit          *reorganizeAudit `json:"audit,omitempty"`
+	DryRun         bool     `json:"dryRun"`
+	Sources        int      `json:"sources"`
+	Migrated       int      `json:"migrated"`
+	Repaired       int      `json:"repaired,omitempty"`
+	Renumbered     int      `json:"renumbered,omitempty"`
+	Skipped        int      `json:"skipped"`
+	Failed         int      `json:"failed"`
+	SkippedDetails []string `json:"skippedDetails,omitempty"`
+	// RenumberDetails says which episode had to take another number, and
+	// which file already claimed the one it was given.
+	RenumberDetails []string         `json:"renumberDetails,omitempty"`
+	FailureDetails  []string         `json:"failureDetails,omitempty"`
+	Audit           *reorganizeAudit `json:"audit,omitempty"`
 }
 
 // reorganizeAudit is the read-only check that closes a reorganize run
@@ -43,6 +47,14 @@ type reorganizeAudit struct {
 }
 
 const maxSummaryDetails = 20
+
+// addRenumber records an episode that had to take another number.
+func (s *reorganizeSummary) addRenumber(detail string) {
+	s.Renumbered++
+	if len(s.RenumberDetails) < maxSummaryDetails {
+		s.RenumberDetails = append(s.RenumberDetails, detail)
+	}
+}
 
 func (s *reorganizeSummary) addSkip(detail string) {
 	s.Skipped++
@@ -193,6 +205,9 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 	// dealt with once the moves are done.
 	legacyDirs := map[string]bool{}
 
+	// The episode numbers the NFOs on disk already claim, per directory.
+	claims := newSeasonClaims()
+
 	for _, ep := range eps {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -219,6 +234,23 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 			w.repairEpisodeNFO(live, ep, opts, title, task.DryRun, summary)
 			continue
 		}
+		// The number must not be one another file in this season already
+		// claims: two files that claim the same (season, episode) are
+		// merged by a media server into one entry with two versions
+		// (Issue #21).
+		reserved := map[int]bool{}
+		for _, other := range eps {
+			if other.ItemID == ep.ItemID || other.SeasonKey != ep.SeasonKey {
+				continue
+			}
+			reserved[other.EpisodeNumber] = true
+		}
+		claimed := claims.claims(ep.Dir, live, ep.SeasonNumber)
+		if previous, changed := applyFreeNumber(opts, &ep, live, live.UploadDate, claimed, reserved); changed {
+			summary.addRenumber(fmt.Sprintf("%s: episode %d → %d (%d is claimed by %s)",
+				it.Title, previous, ep.EpisodeNumber, previous, filepath.Base(claimed[previous])))
+		}
+
 		if task.DryRun {
 			summary.Migrated++
 			continue
@@ -240,6 +272,7 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 		if oldDir := filepath.Dir(live.FilePath); oldDir != filepath.Dir(target.VideoPath) {
 			legacyDirs[oldDir] = true
 		}
+		claims.add(target.Dir, target.SeasonNumber, target.EpisodeNumber, it.VideoID)
 		summary.Migrated++
 	}
 
