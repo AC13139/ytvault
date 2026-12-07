@@ -429,10 +429,10 @@ func sidecarBase(name string) (string, bool) {
 }
 
 // isEpisodeSidecar reports whether a file is the sidecar of an episode. The
-// series-level tvshow.nfo is not one: it describes the series, not an
-// episode, and it must survive the sweep.
+// series-level tvshow.nfo and the season.nfo are not: they describe the
+// series and the season, not an episode, and they must survive the sweep.
 func isEpisodeSidecar(name string) bool {
-	return !strings.EqualFold(name, "tvshow.nfo")
+	return !strings.EqualFold(name, "tvshow.nfo") && !strings.EqualFold(name, "season.nfo")
 }
 
 // backfillMetadata probes items that lack an upload date or a description.

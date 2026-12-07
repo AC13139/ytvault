@@ -135,6 +135,22 @@ func TestRemoveOrphanSidecarsKeepsTvshowNFO(t *testing.T) {
 	}
 }
 
+// TestRemoveOrphanSidecarsKeepsSeasonNFO: the season.nfo describes the
+// season, not an episode. It has no video next to it, so the sweep would
+// have taken it.
+func TestRemoveOrphanSidecarsKeepsSeasonNFO(t *testing.T) {
+	w, _, downloadDir, _ := legacySetup(t)
+	legacy := filepath.Join(downloadDir, "legacy-chan")
+	season := filepath.Join(legacy, "season.nfo")
+	writeFileW(t, season, "<season><title>Season 2026</title></season>")
+
+	w.removeOrphanSidecarsIn(legacy, nil)
+
+	if _, err := os.Stat(season); err != nil {
+		t.Errorf("season.nfo was removed: %v", err)
+	}
+}
+
 // TestRemoveOrphanSidecarsKeepsSidecarOfAVideoInASubdirectory: a sidecar
 // whose video is in a subdirectory still belongs to an episode. The sweep
 // must not take it.
