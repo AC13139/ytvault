@@ -34,6 +34,12 @@ ARG TARGETARCH
 # production.
 ARG YTDLP_VERSION=2026.12.06
 
+# The PO token provider plugin. It is inert until a provider is configured
+# (YTVAULT_POT_PROVIDER_URL), and the app installs it only then — so the
+# default deployment does not depend on it (Issue #29).
+ARG BGUTIL_VERSION=2.0.2
+ARG BGUTIL_SHA256=a26b980bf6d8e8400d8f21445daa4d8381bf6183d20f0be309391f86b31e27ef
+
 # Deno is the JavaScript runtime yt-dlp needs to solve YouTube's JS challenge.
 # Without a usable one, yt-dlp reports every runtime as "unsupported" and the
 # web player client dies with "cannot access local variable 'new_player_ytcfg'"
@@ -80,6 +86,10 @@ RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     chmod 0755 /usr/local/bin/deno && \
     rm -f /tmp/deno.zip && \
     deno --version && \
+    mkdir -p /opt/yt-dlp-plugins && \
+    wget -q -O /opt/yt-dlp-plugins/bgutil-ytdlp-pot-provider.zip \
+      "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/${BGUTIL_VERSION}/bgutil-ytdlp-pot-provider.zip" && \
+    echo "${BGUTIL_SHA256}  /opt/yt-dlp-plugins/bgutil-ytdlp-pot-provider.zip" | sha256sum -c - && \
     ffmpeg_version="$(dpkg-query -W -f='${Version}' ffmpeg)" && \
     ffmpeg_upstream="${ffmpeg_version#*:}" && \
     if ! dpkg --compare-versions "$ffmpeg_upstream" ge '7.1.6'; then \
