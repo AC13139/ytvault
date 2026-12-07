@@ -349,6 +349,10 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	if err := w.waitDownloadPause(ctx); err != nil {
 		return err
 	}
+	// A PO token provider that comes up after the app started is worth
+	// picking up. The check is remembered for a few minutes, so this costs
+	// nothing most of the time (Issue #29).
+	ytdlp.RefreshPOTokenProvider()
 	w.noteDownloadStarted()
 
 	log.Printf("worker: downloading %s — %s", item.VideoID, item.Title)

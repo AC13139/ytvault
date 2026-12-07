@@ -62,6 +62,9 @@ func NewApp(cfg Config) (*App, error) {
 	w := worker.New(s, cfg.DownloadDir)
 	sc := scheduler.New(s, w)
 	sc.Start()
+	// A PO token provider is optional: without one, yt-dlp keeps asking
+	// YouTube without a token and gets the bot check (Issue #29).
+	ytdlp.EnablePOTokenProvider(os.Getenv(ytdlp.POTokenProviderEnv))
 	return &App{
 		store:       s,
 		worker:      w,
