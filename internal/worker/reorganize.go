@@ -138,7 +138,7 @@ func (w *Worker) reorganizeSource(ctx context.Context, task models.Task, src mod
 	}
 
 	title := w.ensureSeriesTitle(src)
-	seriesName := w.resolveSeriesName(src, title)
+	seriesName := w.ensureSeriesDir(src, title)
 	seriesDir := filepath.Join(w.downloadDir, opts.RootFolder, seriesName)
 
 	// The download pipeline holds this lock from planning until its new
@@ -639,6 +639,17 @@ func (w *Worker) staleSidecarPath(path, suffix string) (string, bool) {
 	if !strings.HasSuffix(path, suffix) {
 		return "", false
 	}
+	return w.mediaFilePath(path)
+}
+
+// mediaFilePath returns the path a file in the media library may be removed
+// at, and whether it may be removed at all.
+//
+// The directory of the file is resolved first and the file is then named
+// inside that resolved directory. Removing the resolved path means a
+// directory swapped for a symbolic link after the check cannot send the
+// removal outside the download directory.
+func (w *Worker) mediaFilePath(path string) (string, bool) {
 	base := filepath.Base(path)
 	if base == "." || base == string(filepath.Separator) || base == ".." {
 		return "", false
@@ -657,6 +668,47 @@ func (w *Worker) staleSidecarPath(path, suffix string) (string, bool) {
 		return "", false
 	}
 	return filepath.Join(dir, base), true
+}
+
+// RemoveMediaFiles removes the files of a media item: its video and the
+// sidecars that belong to it.
+//
+// The sidecars go with the video. An NFO without its video is a ghost
+// episode a media server still lists, and one that claims an episode number
+// another episode now has is what makes it merge two videos into one entry
+// with two versions (Issue #21).
+func (w *Worker) RemoveMediaFiles(item models.MediaItem) {
+	// The video is the file the item is: it was downloaded by ytvault, and
+	// deleting the item means deleting it.
+	if item.FilePath != "" {
+		if err := os.Remove(item.FilePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("worker: could not remove %s: %v", item.FilePath, err)
+		}
+	}
+	// The sidecars are only removed when they really are the ones the state
+	// records, and when they lie inside the download directory.
+	if item.NFOPath != "" {
+		w.removeMediaFile(item.NFOPath, ".nfo")
+	}
+	if item.ThumbnailPath != "" {
+		w.removeMediaFile(item.ThumbnailPath, "-thumb.jpg")
+	}
+}
+
+// removeMediaFile removes one sidecar of a media item. suffix is the ending
+// the file must have: a recorded path is only removed when it really is the
+// sidecar it claims to be.
+func (w *Worker) removeMediaFile(path, suffix string) {
+	if !strings.HasSuffix(path, suffix) {
+		return
+	}
+	removable, ok := w.mediaFilePath(path)
+	if !ok {
+		return
+	}
+	if err := os.Remove(removable); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("worker: could not remove %s: %v", path, err)
+	}
 }
 
 // withinDownloadDir reports whether path really lies inside the download

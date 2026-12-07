@@ -27,6 +27,10 @@ type Worker struct {
 	cancels  map[string]context.CancelFunc // taskID → cancel
 	dlSem    chan struct{}                 // download concurrency limiter
 	srcLocks map[string]*sync.Mutex        // sourceID → per-source serialization
+	// seriesMu serializes the freezing of the series directory names, so
+	// two sources organized at the same moment cannot be given the same
+	// one.
+	seriesMu sync.Mutex
 }
 
 // New creates a Worker. downloadDir is where video files are saved.

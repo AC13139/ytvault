@@ -37,6 +37,7 @@ type Source struct {
 	PosterURL          string          `json:"posterUrl,omitempty"`     // original remote URL
 	Series             *SeriesOverride `json:"series,omitempty"`        // per-source series override; nil = inherit global
 	SeriesTitle        string          `json:"seriesTitle,omitempty"`   // frozen series display name (set on first layout)
+	SeriesDir          string          `json:"seriesDir,omitempty"`     // frozen series directory name (set on first layout)
 	Status             SourceStatus    `json:"status"`
 	CreatedAt          time.Time       `json:"createdAt"`
 	UpdatedAt          time.Time       `json:"updatedAt"`

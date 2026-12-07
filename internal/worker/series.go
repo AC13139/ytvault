@@ -38,6 +38,37 @@ func (w *Worker) ResolveSeriesName(src models.Source, title string) string {
 	return w.resolveSeriesName(src, title)
 }
 
+// ResolveSeriesDir returns the series directory a source uses: the one
+// frozen on its first layout, or the name it would get now.
+func (w *Worker) ResolveSeriesDir(src models.Source, title string) string {
+	if src.SeriesDir != "" {
+		return src.SeriesDir
+	}
+	return w.resolveSeriesName(src, title)
+}
+
+// ensureSeriesDir freezes the series directory name of a source on its first
+// layout and returns it.
+//
+// The name is frozen because it is derived from the sources that exist at
+// the moment: a source that is deleted would otherwise let another source
+// take over its directory, and the two sets of episodes would end up in one
+// season with the same numbers (Issue #21).
+func (w *Worker) ensureSeriesDir(src models.Source, title string) string {
+	if src.SeriesDir != "" {
+		return src.SeriesDir
+	}
+	// One source at a time: two sources organized at the same moment must
+	// not both be given the same name.
+	w.seriesMu.Lock()
+	defer w.seriesMu.Unlock()
+	name := w.resolveSeriesName(src, title)
+	if err := w.store.UpdateSourceSeriesDir(src.ID, name); err != nil {
+		log.Printf("worker: freeze series dir for %s: %v", src.ID, err)
+	}
+	return name
+}
+
 // ensureSeriesTitle freezes the series display name on first layout so later
 // reindex renames of Source.Title cannot move the series directory (S1 rules:
 // playlist sources use the playlist title, channel sources the channel name —
@@ -214,7 +245,7 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 	opts := w.seriesOptions(src)
 	cfg := w.store.GetConfig()
 	title := w.ensureSeriesTitle(src)
-	seriesName := w.resolveSeriesName(src, title)
+	seriesName := w.ensureSeriesDir(src, title)
 
 	// Backfill missing metadata before planning (network, no store lock held).
 	if item.UploadDate == nil || item.Description == "" {
