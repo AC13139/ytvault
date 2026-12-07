@@ -15,7 +15,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -o /app/ytvault-api ./apps/api && \
 CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT}" \
-    -o /app/yd ./apps/cli
+    -o /app/yd ./apps/cli && \
+CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
+    -ldflags "-s -w" \
+    -o /app/nfoclean ./apps/nfoclean
 
 # ── Runtime stage ──────────────────────────────────────────────────────────────
 # Named `runtime` so the workflows can exclude it from the build cache with
@@ -61,6 +64,7 @@ RUN useradd -r -u 1000 -m ytvault && \
 
 COPY --from=builder /app/ytvault-api /usr/local/bin/ytvault-api
 COPY --from=builder /app/yd /usr/local/bin/yd
+COPY --from=builder /app/nfoclean /usr/local/bin/nfoclean
 
 ENV YTVAULT_ADDR=:8080
 ENV YTVAULT_DATA_PATH=/data/state.json

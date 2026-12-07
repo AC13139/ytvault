@@ -21,15 +21,19 @@ import (
 // rendered by the Tasks UI: migrated / skipped / failed counters plus capped
 // detail lists.
 type reorganizeSummary struct {
-	DryRun         bool             `json:"dryRun"`
-	Sources        int              `json:"sources"`
-	Migrated       int              `json:"migrated"`
-	Repaired       int              `json:"repaired,omitempty"`
-	Skipped        int              `json:"skipped"`
-	Failed         int              `json:"failed"`
-	SkippedDetails []string         `json:"skippedDetails,omitempty"`
-	FailureDetails []string         `json:"failureDetails,omitempty"`
-	Audit          *reorganizeAudit `json:"audit,omitempty"`
+	DryRun         bool     `json:"dryRun"`
+	Sources        int      `json:"sources"`
+	Migrated       int      `json:"migrated"`
+	Repaired       int      `json:"repaired,omitempty"`
+	Renumbered     int      `json:"renumbered,omitempty"`
+	Skipped        int      `json:"skipped"`
+	Failed         int      `json:"failed"`
+	SkippedDetails []string `json:"skippedDetails,omitempty"`
+	// RenumberDetails says which episode had to take another number, and
+	// which file already claimed the one it was given.
+	RenumberDetails []string         `json:"renumberDetails,omitempty"`
+	FailureDetails  []string         `json:"failureDetails,omitempty"`
+	Audit           *reorganizeAudit `json:"audit,omitempty"`
 }
 
 // reorganizeAudit is the read-only check that closes a reorganize run
@@ -43,6 +47,14 @@ type reorganizeAudit struct {
 }
 
 const maxSummaryDetails = 20
+
+// addRenumber records an episode that had to take another number.
+func (s *reorganizeSummary) addRenumber(detail string) {
+	s.Renumbered++
+	if len(s.RenumberDetails) < maxSummaryDetails {
+		s.RenumberDetails = append(s.RenumberDetails, detail)
+	}
+}
 
 func (s *reorganizeSummary) addSkip(detail string) {
 	s.Skipped++
@@ -138,7 +150,7 @@ func (w *Worker) reorganizeSource(ctx context.Context, task models.Task, src mod
 	}
 
 	title := w.ensureSeriesTitle(src)
-	seriesName := w.resolveSeriesName(src, title)
+	seriesName := w.ensureSeriesDir(src, title)
 	seriesDir := filepath.Join(w.downloadDir, opts.RootFolder, seriesName)
 
 	// The download pipeline holds this lock from planning until its new
@@ -193,6 +205,9 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 	// dealt with once the moves are done.
 	legacyDirs := map[string]bool{}
 
+	// The episode numbers the NFOs on disk already claim, per directory.
+	claims := newSeasonClaims()
+
 	for _, ep := range eps {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -213,6 +228,27 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 			summary.addSkip(fmt.Sprintf("%s: source file missing (%s)", it.Title, live.FilePath))
 			continue
 		}
+		// The number must not be one another file in this season already
+		// claims: two files that claim the same (season, episode) are
+		// merged by a media server into one entry with two versions
+		// (Issue #21).
+		//
+		// The number is settled before the path is compared with the one
+		// the item has: an episode that took another number is placed under
+		// that number, and a second run must find it there.
+		reserved := map[int]bool{}
+		for _, other := range eps {
+			if other.ItemID == ep.ItemID || other.SeasonKey != ep.SeasonKey {
+				continue
+			}
+			reserved[other.EpisodeNumber] = true
+		}
+		claimed := claims.claims(ep.Dir, live, ep.SeasonNumber)
+		if previous, changed := applyFreeNumber(opts, &ep, live, live.UploadDate, claimed, reserved); changed {
+			summary.addRenumber(fmt.Sprintf("%s: episode %d → %d (%d is claimed by %s)",
+				it.Title, previous, ep.EpisodeNumber, previous, filepath.Base(claimed[previous])))
+		}
+
 		// Idempotency: already at the planned path. Only its NFO can still
 		// need attention.
 		if live.FilePath == ep.VideoPath {
@@ -240,6 +276,7 @@ func (w *Worker) reorganizeLocked(ctx context.Context, task models.Task, src mod
 		if oldDir := filepath.Dir(live.FilePath); oldDir != filepath.Dir(target.VideoPath) {
 			legacyDirs[oldDir] = true
 		}
+		claims.add(target.Dir, target.SeasonNumber, target.EpisodeNumber, it.VideoID)
 		summary.Migrated++
 	}
 
@@ -500,8 +537,11 @@ func (w *Worker) rollbackEpisode(target mediaserver.Episode, live models.MediaIt
 func (w *Worker) repairEpisodeNFO(live models.MediaItem, ep mediaserver.Episode, opts mediaserver.Options, title string, dryRun bool, summary *reorganizeSummary) {
 	usable := samePath(live.NFOPath, ep.NFOPath)
 	if usable {
-		_, _, ok, err := mediaserver.ReadEpisodeNumbers(ep.NFOPath)
-		usable = err == nil && ok
+		// The numbers must be the planned ones: an NFO that carries another
+		// number — written by a media server, or left over from an earlier
+		// number the episode had — is rewritten.
+		season, episode, ok, err := mediaserver.ReadEpisodeNumbers(ep.NFOPath)
+		usable = err == nil && ok && season == ep.SeasonNumber && episode == ep.EpisodeNumber
 	}
 	if !opts.WriteNFO || dryRun || usable {
 		summary.addSkip(fmt.Sprintf("%s: already organized", live.Title))
@@ -639,6 +679,17 @@ func (w *Worker) staleSidecarPath(path, suffix string) (string, bool) {
 	if !strings.HasSuffix(path, suffix) {
 		return "", false
 	}
+	return w.mediaFilePath(path)
+}
+
+// mediaFilePath returns the path a file in the media library may be removed
+// at, and whether it may be removed at all.
+//
+// The directory of the file is resolved first and the file is then named
+// inside that resolved directory. Removing the resolved path means a
+// directory swapped for a symbolic link after the check cannot send the
+// removal outside the download directory.
+func (w *Worker) mediaFilePath(path string) (string, bool) {
 	base := filepath.Base(path)
 	if base == "." || base == string(filepath.Separator) || base == ".." {
 		return "", false
@@ -657,6 +708,47 @@ func (w *Worker) staleSidecarPath(path, suffix string) (string, bool) {
 		return "", false
 	}
 	return filepath.Join(dir, base), true
+}
+
+// RemoveMediaFiles removes the files of a media item: its video and the
+// sidecars that belong to it.
+//
+// The sidecars go with the video. An NFO without its video is a ghost
+// episode a media server still lists, and one that claims an episode number
+// another episode now has is what makes it merge two videos into one entry
+// with two versions (Issue #21).
+func (w *Worker) RemoveMediaFiles(item models.MediaItem) {
+	// The video is the file the item is: it was downloaded by ytvault, and
+	// deleting the item means deleting it.
+	if item.FilePath != "" {
+		if err := os.Remove(item.FilePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("worker: could not remove %s: %v", item.FilePath, err)
+		}
+	}
+	// The sidecars are only removed when they really are the ones the state
+	// records, and when they lie inside the download directory.
+	if item.NFOPath != "" {
+		w.removeMediaFile(item.NFOPath, ".nfo")
+	}
+	if item.ThumbnailPath != "" {
+		w.removeMediaFile(item.ThumbnailPath, "-thumb.jpg")
+	}
+}
+
+// removeMediaFile removes one sidecar of a media item. suffix is the ending
+// the file must have: a recorded path is only removed when it really is the
+// sidecar it claims to be.
+func (w *Worker) removeMediaFile(path, suffix string) {
+	if !strings.HasSuffix(path, suffix) {
+		return
+	}
+	removable, ok := w.mediaFilePath(path)
+	if !ok {
+		return
+	}
+	if err := os.Remove(removable); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("worker: could not remove %s: %v", path, err)
+	}
 }
 
 // withinDownloadDir reports whether path really lies inside the download

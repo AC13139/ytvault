@@ -287,6 +287,36 @@ It talks to the API at `YTVAULT_API`, which defaults to
 
 ---
 
+## Media Library Cleanup
+
+`nfoclean` finds the episode metadata a media server misreads and repairs it:
+
+```bash
+# report only — nothing on disk changes
+nfoclean --root /downloads --state /data/state.json
+
+# move the unused files out of the library
+nfoclean --root /downloads --state /data/state.json \
+          --quarantine /data/nfo-quarantine --apply
+```
+
+It ships in the container image, so it can be run where the library lives:
+
+```bash
+docker compose exec ytvault nfoclean --root /downloads --state /data/state.json \
+          --quarantine /data/nfo-quarantine
+```
+
+- An NFO whose video is gone is **moved** into the quarantine directory, which
+  mirrors the library's layout. Nothing is ever deleted, so a file can be put
+  back by hand.
+- An NFO that lost its episode number is given the number the state knows. The
+  rest of the file — the plot, the actors — is left as the media server wrote
+  it.
+- An NFO the state cannot vouch for is only reported, never rewritten.
+
+---
+
 ## API Reference
 
 ### Sources

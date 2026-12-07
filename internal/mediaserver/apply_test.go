@@ -207,3 +207,30 @@ func TestReadEpisodeNumbersRefusesHugeFile(t *testing.T) {
 		t.Errorf("a huge nfo was read: ok=%v err=%v", ok, err)
 	}
 }
+
+// TestFinalizeEpisodeNeverReplacesAFile: the file at the planned path
+// belongs to an episode. Replacing it would lose a video the library has.
+func TestFinalizeEpisodeNeverReplacesAFile(t *testing.T) {
+	root := t.TempDir()
+	staged := filepath.Join(root, "legacy", "old.mp4")
+	writeFile(t, staged, "NEW VIDEO")
+
+	ep := testEpisode(root)
+	writeFile(t, ep.VideoPath, "THE VIDEO THAT IS ALREADY THERE")
+	opts := testOpts()
+
+	err := FinalizeEpisode(ep, staged, EpisodeNFO{Title: "Alpha", Season: ep.SeasonNumber, Episode: ep.EpisodeNumber}, opts, nil)
+	if err == nil {
+		t.Fatal("finalizing onto an occupied path must fail")
+	}
+	data, err := os.ReadFile(ep.VideoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "THE VIDEO THAT IS ALREADY THERE" {
+		t.Fatalf("the file that was there was replaced: %q", data)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Fatalf("the staged video was lost: %v", err)
+	}
+}

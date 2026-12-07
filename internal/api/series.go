@@ -50,7 +50,7 @@ func (a *App) planSourcePreview(sourceID string) (models.Source, mediaserver.Opt
 	if title == "" {
 		title = src.Title
 	}
-	seriesName := a.worker.ResolveSeriesName(src, title)
+	seriesName := a.worker.ResolveSeriesDir(src, title)
 
 	items := worker.DoneOnly(a.store.ListMediaItemsBySource(sourceID))
 	eps := mediaserver.Plan(opts, a.downloadDir, seriesName, worker.PlanItems(items), worker.ExtMap(items))

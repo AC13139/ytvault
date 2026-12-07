@@ -19,7 +19,9 @@ func FinalizeEpisode(ep Episode, stagedVideo string, nfo EpisodeNFO, opts Option
 	if err := os.MkdirAll(ep.Dir, 0o755); err != nil {
 		return fmt.Errorf("create season dir: %w", err)
 	}
-	if err := MoveFile(stagedVideo, ep.VideoPath); err != nil {
+	// The file at the planned path is never taken from another episode: it
+	// is a video the library already has, and replacing it would lose it.
+	if err := MoveFileNoReplace(stagedVideo, ep.VideoPath); err != nil {
 		return fmt.Errorf("move video: %w", err)
 	}
 

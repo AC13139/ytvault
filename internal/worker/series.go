@@ -33,9 +33,40 @@ func PlanItems(items []models.MediaItem) []mediaserver.Item { return planItems(i
 // ExtMap collects known file extensions per item.
 func ExtMap(items []models.MediaItem) map[string]string { return extMap(items) }
 
-// ResolveSeriesName returns the unique series directory name for a source.
-func (w *Worker) ResolveSeriesName(src models.Source, title string) string {
+// ResolveSeriesDir returns the series directory a source uses: the one
+// frozen on its first layout, or the name it would get now.
+func (w *Worker) ResolveSeriesDir(src models.Source, title string) string {
+	if src.SeriesDir != "" {
+		return src.SeriesDir
+	}
 	return w.resolveSeriesName(src, title)
+}
+
+// ensureSeriesDir freezes the series directory name of a source on its first
+// layout and returns it.
+//
+// The name is frozen because it is derived from the sources that exist at
+// the moment: a source that is deleted would otherwise let another source
+// take over its directory, and the two sets of episodes would end up in one
+// season with the same numbers (Issue #21).
+func (w *Worker) ensureSeriesDir(src models.Source, title string) string {
+	// One source at a time: two sources organized at the same moment must
+	// not both be given the same name.
+	w.seriesMu.Lock()
+	defer w.seriesMu.Unlock()
+	// The source is read again: another path may have frozen the name in
+	// the meantime, and a frozen name never changes.
+	if fresh, ok := w.store.GetSource(src.ID); ok && fresh.SeriesDir != "" {
+		return fresh.SeriesDir
+	}
+	if src.SeriesDir != "" {
+		return src.SeriesDir
+	}
+	name := w.resolveSeriesName(src, title)
+	if err := w.store.UpdateSourceSeriesDir(src.ID, name); err != nil {
+		log.Printf("worker: freeze series dir for %s: %v", src.ID, err)
+	}
+	return name
 }
 
 // ensureSeriesTitle freezes the series display name on first layout so later
@@ -188,6 +219,21 @@ func (w *Worker) writeSeriesRoot(seriesDir string, src models.Source, title stri
 	}
 }
 
+// moveOwnFileAside moves an item's own file out of the way when the plan
+// puts the new download at the path the old file already has. It returns the
+// path the old file was moved to, or an empty string when there was nothing
+// to move.
+func moveOwnFileAside(item models.MediaItem, target mediaserver.Episode, staging string) (string, error) {
+	if item.FilePath == "" || !samePath(item.FilePath, target.VideoPath) {
+		return "", nil
+	}
+	aside := filepath.Join(staging, "previous"+filepath.Ext(item.FilePath))
+	if err := mediaserver.MoveFileNoReplace(item.FilePath, aside); err != nil {
+		return "", fmt.Errorf("move the previous file aside: %w", err)
+	}
+	return aside, nil
+}
+
 // runDownloadSeries is the series-mode download pipeline: probe missing
 // metadata → plan → download to staging → finalize (dir → video → thumb →
 // nfo) → write back layout → optional season renumber.
@@ -199,7 +245,7 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 	opts := w.seriesOptions(src)
 	cfg := w.store.GetConfig()
 	title := w.ensureSeriesTitle(src)
-	seriesName := w.resolveSeriesName(src, title)
+	seriesName := w.ensureSeriesDir(src, title)
 
 	// Backfill missing metadata before planning (network, no store lock held).
 	if item.UploadDate == nil || item.Description == "" {
@@ -262,6 +308,22 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 		}
 		ep.EpisodeNumber = mediaserver.AppendEpisodeNumber(opts, w.downloadDir, seriesName, planItems(planInput), organized, item.ID)
 	}
+	// The number must not be one another file in this season already
+	// claims: two files that claim the same (season, episode) are merged by
+	// a media server into one entry with two versions (Issue #21).
+	reserved := map[int]bool{}
+	for _, other := range eps {
+		if other.ItemID == item.ID || other.SeasonKey != ep.SeasonKey {
+			continue
+		}
+		reserved[other.EpisodeNumber] = true
+	}
+	claims := newSeasonClaims()
+	if previous, changed := applyFreeNumber(opts, ep, item, item.UploadDate, claims.claims(ep.Dir, item, ep.SeasonNumber), reserved); changed {
+		log.Printf("worker: %s takes episode number %d instead of %d: %d is claimed by another file",
+			item.Title, ep.EpisodeNumber, previous, previous)
+	}
+
 	*ep = mediaserver.LocalizeEpisode(*ep, filepath.Ext(ep.VideoPath), "")
 
 	// Download to a private staging dir, then finalize atomically.
@@ -285,8 +347,24 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 		target = mediaserver.LocalizeEpisode(target, ext, " ["+item.VideoID+"]")
 	}
 
+	// A re-download of an item that already has its file at the planned
+	// path: the old file is moved aside so the new one can take its place.
+	// It is put back when the new one cannot be placed.
+	aside, err := moveOwnFileAside(item, target, staging)
+	if err != nil {
+		return err
+	}
+
 	fetchThumb := func() error { return mediaserver.FetchVideoThumbnail(ctx, item.VideoID, target.ThumbPath) }
 	if err := mediaserver.FinalizeEpisode(target, staged, episodeNFO(target, item, title), opts, fetchThumb); err != nil {
+		if aside != "" {
+			if rbErr := mediaserver.MoveFile(aside, item.FilePath); rbErr != nil {
+				log.Printf("worker: could not put the previous file back: %v", rbErr)
+			}
+		}
+		// The item must not stay in "downloading": the task failed, and
+		// the reason belongs to the item the user can retry.
+		_ = w.store.UpdateMediaItemStatus(item.ID, models.MediaItemStatusFailed, item.FilePath, err.Error(), 0)
 		return err
 	}
 

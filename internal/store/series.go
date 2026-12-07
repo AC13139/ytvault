@@ -95,6 +95,27 @@ func (s *Store) UpdateSourceSeriesTitle(id, title string) error {
 	return fmt.Errorf("source %s not found", id)
 }
 
+// UpdateSourceSeriesDir freezes the series directory name of a source.
+//
+// The name is frozen on first layout and never changes: a directory that
+// another source may claim later must not be reused, or the two sources'
+// episodes would share one season and their numbers would collide
+// (Issue #21).
+func (s *Store) UpdateSourceSeriesDir(id, dir string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Sources {
+		src := &s.state.Sources[i]
+		if src.ID != id {
+			continue
+		}
+		src.SeriesDir = dir
+		src.UpdatedAt = time.Now().UTC()
+		return s.saveLocked()
+	}
+	return fmt.Errorf("source %s not found", id)
+}
+
 // ListAllMediaItems returns every media item across all sources.
 func (s *Store) ListAllMediaItems() []models.MediaItem {
 	s.mu.RLock()

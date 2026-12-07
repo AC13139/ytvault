@@ -804,10 +804,10 @@ func (a *App) handleDeleteMedia(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "delete_failed", err.Error())
 		return
 	}
-	// Delete the physical file if it exists
-	if deleted.FilePath != "" {
-		os.Remove(deleted.FilePath)
-	}
+	// Delete the physical file if it exists, and the sidecars that belong
+	// to it: an NFO without its video is a ghost episode the media server
+	// still lists (Issue #21).
+	a.worker.RemoveMediaFiles(deleted)
 	w.WriteHeader(http.StatusNoContent)
 }
 
