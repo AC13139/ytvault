@@ -844,13 +844,15 @@ func (s *Store) UpdateSourceRetention(id string, days int) error {
 }
 
 // TogglePin toggles the Pinned flag on a media item.
+// Pinning is a local flag, not a change to the file, so it must not touch
+// UpdatedAt: that stamp is what the UI shows as the download date and sorts
+// the Media Library by, and a pinned video has not been downloaded again.
 func (s *Store) TogglePin(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.state.MediaItems {
 		if s.state.MediaItems[i].ID == id {
 			s.state.MediaItems[i].Pinned = !s.state.MediaItems[i].Pinned
-			s.state.MediaItems[i].UpdatedAt = time.Now().UTC()
 			if err := s.saveLocked(); err != nil {
 				return false, err
 			}
