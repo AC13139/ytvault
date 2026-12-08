@@ -8,12 +8,11 @@ published version only. Users should pin a version tag rather than tracking
 
 | Version | Supported | Notes |
 |---|---|---|
-| Latest published tag (currently `v1.1.0`) | ✅ | Receives security fixes |
-| `dev` / `:beta` | ❌ | Development branch; no guarantees |
+| Latest published tag (currently `v1.2.8`) | ✅ | Receives security fixes |
 | Older tags | ❌ | Upgrade to the latest tag |
 
 Check the available tags at <https://github.com/AC13139/ytvault/tags>.
-Official releases are Git tags; the repository does not publish GitHub Releases.
+Official releases are Git tags, and each one has a GitHub Release with its notes.
 
 ## Reporting a Vulnerability
 
