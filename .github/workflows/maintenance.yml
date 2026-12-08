@@ -1,0 +1,63 @@
+name: Maintenance
+
+# Housekeeping that needs the Docker Hub credentials, which only exist as
+# repository secrets and are therefore not available on a laptop.
+#
+# Right now this deletes the orphaned `beta` tag: the `dev` branch it was
+# published from no longer exists, so nothing will ever move it again and
+# it would keep pointing at an old image.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Docker Hub tag to delete (e.g. beta)'
+        required: true
+        default: 'beta'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  delete-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete the Docker Hub tag
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          url="https://hub.docker.com/v2/repositories/ac13139/ytvault/tags/${TAG}/"
+          echo "GET  ${url}"
+          before=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${DOCKERHUB_TOKEN}" "${url}")
+          echo "  -> ${before}"
+          if [ "${before}" = "404" ]; then
+            echo "Tag '${TAG}' does not exist — nothing to delete."
+            exit 0
+          fi
+          if [ "${before}" != "200" ]; then
+            echo "Unexpected status ${before} — refusing to continue." >&2
+            exit 1
+          fi
+          echo "DELETE ${url}"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer ${DOCKERHUB_TOKEN}" "${url}")
+          echo "  -> ${code}"
+          case "${code}" in
+            204|200|404) ;;
+            *) echo "Delete failed with ${code}." >&2; exit 1;;
+          esac
+          after=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${DOCKERHUB_TOKEN}" "${url}")
+          echo "GET  ${url}"
+          echo "  -> ${after}"
+          if [ "${after}" = "404" ]; then
+            echo "Tag '${TAG}' is gone."
+          else
+            echo "Tag '${TAG}' still exists." >&2
+            exit 1
+          fi
