@@ -29,13 +29,30 @@ jobs:
     steps:
       - name: Delete the Docker Hub tag
         env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           url="https://hub.docker.com/v2/repositories/ac13139/ytvault/tags/${TAG}/"
+
+          # The Hub API wants a JWT. The stored secret is the token the
+          # registry login uses, so exchange it for a JWT first.
+          echo "POST https://hub.docker.com/v2/users/login/"
+          body=$(curl -sS -X POST "https://hub.docker.com/v2/users/login/" \
+            -H "Content-Type: application/json" \
+            -d "{\"username\":\"${DOCKERHUB_USERNAME}\",\"password\":\"${DOCKERHUB_TOKEN}\"}")
+          jwt=$(printf '%s' "${body}" | python3 -c "import json,sys; print(json.load(sys.stdin).get('token',''))" 2>/dev/null || true)
+          if [ -z "${jwt}" ]; then
+            echo "Could not obtain a Docker Hub JWT." >&2
+            printf '%s\n' "${body}" | head -c 300 >&2
+            echo >&2
+            exit 1
+          fi
+          echo "  -> got a JWT"
+
           echo "GET  ${url}"
-          before=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${DOCKERHUB_TOKEN}" "${url}")
+          before=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${jwt}" "${url}")
           echo "  -> ${before}"
           if [ "${before}" = "404" ]; then
             echo "Tag '${TAG}' does not exist — nothing to delete."
@@ -46,13 +63,13 @@ jobs:
             exit 1
           fi
           echo "DELETE ${url}"
-          code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer ${DOCKERHUB_TOKEN}" "${url}")
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer ${jwt}" "${url}")
           echo "  -> ${code}"
           case "${code}" in
             204|200|404) ;;
             *) echo "Delete failed with ${code}." >&2; exit 1;;
           esac
-          after=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${DOCKERHUB_TOKEN}" "${url}")
+          after=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${jwt}" "${url}")
           echo "GET  ${url}"
           echo "  -> ${after}"
           if [ "${after}" = "404" ]; then
