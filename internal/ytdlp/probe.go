@@ -42,7 +42,12 @@ func ProbeVideo(videoURL string) (ProbeInfo, error) {
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			return ProbeInfo{}, fmt.Errorf("yt-dlp: %s", strings.TrimSpace(string(exitErr.Stderr)))
+			// The failure is classified like a download failure: a video the
+			// account cannot see is not a video that can be downloaded
+			// either, and the caller has to be able to tell the two apart
+			// (Issue #28).
+			stderr := strings.TrimSpace(string(exitErr.Stderr))
+			return ProbeInfo{}, NewError(Classify(stderr), stderr, err)
 		}
 		return ProbeInfo{}, fmt.Errorf("yt-dlp exec: %w", err)
 	}

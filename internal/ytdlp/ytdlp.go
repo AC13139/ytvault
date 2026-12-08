@@ -81,6 +81,14 @@ func HasLoginCookies(cookiesFile string) bool {
 // and a burst of them is what gets it limited for an hour (Issue #28).
 const downloadRequestPause = "3"
 
+// The intervals yt-dlp uses between the extractions of one video and
+// between its retries. They are the rest of yt-dlp's "-t sleep" preset, which
+// is what the wiki points at for a download rate that stays under the limit.
+const (
+	downloadSleepInterval    = "10"
+	downloadMaxSleepInterval = "20"
+)
+
 // downloadArgs returns baseArgs plus download-specific flags.
 // Uses default player client (less likely to trigger captcha than web).
 // Trims trailing whitespace from metadata fields to prevent filesystem issues.
@@ -99,6 +107,10 @@ func downloadArgs() []string {
 		// an hour (Issue #28). The pause is inside one yt-dlp run; the
 		// worker adds another one between runs.
 		"--sleep-requests", downloadRequestPause,
+		// The rest of yt-dlp's "-t sleep" preset: the pause between the
+		// extractions of one video and between the retries.
+		"--sleep-interval", downloadSleepInterval,
+		"--max-sleep-interval", downloadMaxSleepInterval,
 	)
 	return args
 }

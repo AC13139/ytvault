@@ -251,6 +251,16 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 	if item.UploadDate == nil || item.Description == "" {
 		if pi, err := ytdlp.ProbeVideo(item.URL); err != nil {
 			log.Printf("worker: probe %s: %v", item.VideoID, err)
+			// A video the account cannot see — members-only, private or
+			// removed — will not download either. Skip it now: yt-dlp
+			// would otherwise retry it for minutes before saying the
+			// same thing, and it would hold a download slot the whole
+			// time (Issue #28).
+			if kind, ok := ytdlp.KindOf(err); ok && kind == ytdlp.KindUnavail {
+				skipErr := fmt.Errorf("probe %s: %w", item.VideoID, err)
+				_ = w.store.UpdateMediaItemFailure(item.ID, models.MediaItemStatusFailed, "", "unavailable", skipErr.Error())
+				return skipErr
+			}
 		} else {
 			var ud *time.Time
 			if pi.UploadDate != "" {
