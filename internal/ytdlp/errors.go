@@ -1,6 +1,7 @@
 package ytdlp
 
 import (
+	"errors"
 	"strings"
 )
 
@@ -112,6 +113,16 @@ var kindMessage = map[Kind]string{
 	KindInternal:  "yt-dlp 自身报错，不是这个视频的问题。",
 	KindNetwork:   "网络错误。",
 	KindUnknown:   "下载失败。",
+}
+
+// KindOf returns the kind of a failure, when it is one that yt-dlp
+// classified.
+func KindOf(err error) (Kind, bool) {
+	var yerr *Error
+	if !errors.As(err, &yerr) {
+		return KindUnknown, false
+	}
+	return yerr.Kind, true
 }
 
 // Message returns the sentence for a kind.

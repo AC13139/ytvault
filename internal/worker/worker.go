@@ -469,9 +469,12 @@ func failureCode(err error) string {
 // the spread around it. YouTube throttles a session by the number of
 // requests it sees; a queue that empties itself in seconds is what got a
 // production session limited for an hour (Issue #28).
+//
+// The wiki asks for 5 to 10 seconds between downloads, so the pause is five
+// seconds plus up to five of jitter.
 const (
-	downloadPause       = 3 * time.Second
-	downloadPauseJitter = 2 * time.Second
+	downloadPause       = 5 * time.Second
+	downloadPauseJitter = 5 * time.Second
 )
 
 // rateLimitCooldown is how long the session is left alone after YouTube

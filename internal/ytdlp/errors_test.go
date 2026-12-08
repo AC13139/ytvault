@@ -200,3 +200,19 @@ func TestBaseArgsEnablesDeno(t *testing.T) {
 		t.Fatalf("deno is not enabled as a JavaScript runtime: %s", joined)
 	}
 }
+
+// TestDownloadArgsCarryTheSleepPreset: the pauses yt-dlp takes between the
+// requests of one video and between its retries are what keeps a batch under
+// YouTube's rate limit (Issue #28).
+func TestDownloadArgsCarryTheSleepPreset(t *testing.T) {
+	joined := strings.Join(downloadArgs(), " ")
+	for _, want := range []string{
+		"--sleep-requests 3",
+		"--sleep-interval 10",
+		"--max-sleep-interval 20",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the download arguments lack %q: %s", want, joined)
+		}
+	}
+}
