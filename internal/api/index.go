@@ -6,10 +6,21 @@ import (
 	"html"
 	"net/http"
 	"strings"
+	"time"
 
 	"ytvault/internal/models"
 	"ytvault/internal/ytdlp"
 )
+
+// unixOrZero returns the Unix timestamp of t, or 0 when t was never set.
+// The UI sorts on these numbers, so an unset date has to land at one end
+// of the order instead of in the middle.
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
+}
 
 // ── Badge / tag helpers ───────────────────────────────────────────────────────
 
@@ -361,7 +372,7 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		}
 
 		sourceRows = append(sourceRows, fmt.Sprintf(
-			`<div class="source-card%s" data-progress="%d" style="display:flex;gap:14px">`+
+			`<div class="source-card%s" data-progress="%d" data-kind="%s" data-title="%s" data-created="%d">`+
 				`<img class="source-poster" src="/api/v1/sources/%s/poster" onerror="this.style.display='none'" style="width:52px;height:52px;border-radius:50%%;object-fit:cover;flex-shrink:0">`+
 				`<div style="flex:1;min-width:0">`+
 				`<div class="source-header">`+
@@ -374,6 +385,7 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 				`<div class="card-actions">%s</div>`+
 				`</div></div>`,
 			activeClass, pct,
+			html.EscapeString(string(s.Kind)), html.EscapeString(s.Title), unixOrZero(s.CreatedAt),
 			html.EscapeString(s.ID),
 			html.EscapeString(s.Title), html.EscapeString(s.Title),
 			kindClass, html.EscapeString(string(s.Kind)),
@@ -487,6 +499,13 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		if m.UploadDate != nil {
 			metaParts = append(metaParts, "uploaded "+m.UploadDate.Format("2006-01-02"))
 		}
+		// The download time is the item's last update, the same stamp the
+		// "downloaded" label below shows. Items that are not done have no
+		// download time yet and sort to the end of that order.
+		downloadedUnix := int64(0)
+		if m.Status == models.MediaItemStatusDone {
+			downloadedUnix = unixOrZero(m.UpdatedAt)
+		}
 		if m.Status == models.MediaItemStatusDone && !m.UpdatedAt.IsZero() {
 			metaParts = append(metaParts, "downloaded "+m.UpdatedAt.Format("2006-01-02"))
 		}
@@ -508,11 +527,12 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		}
 
 		mediaRows = append(mediaRows, fmt.Sprintf(
-			`<div class="media-row" data-source="%s" data-status="%s">`+
+			`<div class="media-row" data-source="%s" data-status="%s" data-title="%s" data-duration="%d" data-downloaded="%d">`+
 				`<div class="thumb-wrap %s"><img src="https://img.youtube.com/vi/%s/mqdefault.jpg" loading="lazy" onerror="this.style.display='none'"><span class="sr-only">%s</span></div>`+
 				`<div class="media-info"%s><span class="m-title" title="%s">%s</span><span class="m-sub">%s</span>%s</div>`+
 				`<div class="row-actions">%s</div></div>`,
 			html.EscapeString(m.SourceID), html.EscapeString(string(m.Status)),
+			html.EscapeString(m.Title), m.Duration, downloadedUnix,
 			thumbClass, html.EscapeString(m.VideoID), html.EscapeString(string(m.Status)),
 			filePathAttr, html.EscapeString(m.Title), html.EscapeString(m.Title),
 			metaLine, hoverStatus,
@@ -988,7 +1008,7 @@ tr[data-status="queued"] td{opacity:0.6}
 .input-container{max-width:800px}
 .tags{display:flex;gap:4px;flex-wrap:wrap;margin:3px 0}
 /* ── Source cards ── */
-.source-card{background:linear-gradient(135deg,var(--surface) 0%%,var(--surface) calc(100%% - var(--warmth,0%%)),var(--ambient-warm) 100%%);border:1px solid var(--border-subtle);border-radius:var(--card-radius);padding:18px;margin-bottom:10px;transition:background 0.8s,box-shadow 0.8s;cursor:default}
+.source-card{background:linear-gradient(135deg,var(--surface) 0%%,var(--surface) calc(100%% - var(--warmth,0%%)),var(--ambient-warm) 100%%);border:1px solid var(--border-subtle);border-radius:var(--card-radius);padding:18px;margin-bottom:10px;transition:background 0.8s,box-shadow 0.8s;cursor:default;display:flex;gap:14px}
 .source-card:hover{background:var(--surface-hover)}
 .source-card:hover .card-actions{opacity:1;transform:translateY(0)}
 .source-card .card-actions{opacity:0;transform:translateY(6px);transition:all 0.25s ease;margin-top:12px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
@@ -1031,6 +1051,8 @@ tr[data-status="queued"] td{opacity:0.6}
 .media-row .row-actions{opacity:0.3;transition:opacity 0.2s;display:flex;gap:6px;align-items:center;flex-shrink:0}
 .filter-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .filter-bar select{width:auto;min-width:0;flex-shrink:1}
+.filter-bar .filter-search{width:auto;min-width:0;flex:1 1 150px;max-width:240px}
+.filter-group{display:inline-flex;align-items:center;gap:6px}
 /* ── Toast ── */
 #toast{position:fixed;bottom:24px;right:24px;z-index:999;display:flex;flex-direction:column;gap:8px;pointer-events:none}
 .toast-msg{background:var(--surface);border:1px solid var(--border-subtle);border-radius:var(--card-radius);padding:10px 20px;font-size:13px;max-width:400px;pointer-events:auto;animation:tslide .25s ease;box-shadow:0 4px 24px rgba(0,0,0,0.3);color:var(--text)}
@@ -1065,6 +1087,7 @@ tr[data-status="queued"] td{opacity:0.6}
   .card-header{flex-direction:column;align-items:flex-start;gap:8px}
   .filter-bar{width:100%%;flex-wrap:wrap}
   .filter-bar select{flex:1;min-width:80px}
+  .filter-bar .filter-search{flex:1 1 100%%;max-width:none}
   .filter-bar .src-meta{font-size:11px}
   .form-row,.form-row-3{grid-template-columns:1fr}
   .source-card{padding:14px}
@@ -1189,11 +1212,31 @@ tr[data-status="queued"] td{opacity:0.6}
 </div>
 
 <div id="tab-sources" class="tab-content">
-  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px">
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;flex-wrap:wrap;gap:12px">
     <h1 class="page-title" style="margin-bottom:0">Sources <span style="font-size:14px;color:var(--text-muted);font-weight:400">(%d)</span></h1>
-    <button class="btn-primary" onclick="showTab('new')">+ Create</button>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <div class="filter-bar">
+        <span class="filter-group"><span class="src-meta">Type:</span>
+        <select id="source-kind-filter" onchange="filterSources(this.value)" title="Show only sources of this type" aria-label="Filter sources by type">
+          <option value="">All types</option>
+          <option value="channel">Channel</option>
+          <option value="playlist">Playlist</option>
+          <option value="video">Video</option>
+          <option value="collection">Collection</option>
+        </select></span>
+        <span class="filter-group"><span class="src-meta">Sort:</span>
+        <select id="source-sort" onchange="sortSources(this.value)" title="Order the source list" aria-label="Sort sources">
+          <option value="created-desc">Newest first</option>
+          <option value="created-asc">Oldest first</option>
+          <option value="title-asc">Title (A-Z)</option>
+          <option value="title-desc">Title (Z-A)</option>
+        </select></span>
+      </div>
+      <button class="btn-primary" onclick="showTab('new')">+ Create</button>
+    </div>
   </div>
   <div id="sources-list">%s</div>
+  <div id="sources-no-match" class="empty-state" style="display:none"><div class="empty-icon">&#128269;</div><div class="empty-text">No sources of this type</div><div class="empty-sub">Switch the type filter back to "All types" to see every source</div></div>
   <div class="pager" id="pager-sources"></div>
 </div>
 
@@ -1204,18 +1247,29 @@ tr[data-status="queued"] td{opacity:0.6}
       <span class="card-title">Media Items (%d)</span>
       <div class="filter-bar">
         <button class="btn-sm btn-green" title="Download all filtered media (pending, missing, and failed)" onclick="withLoading(this,downloadAll)">Download All</button>
-        <span class="src-meta">Source:</span>
+        <input type="text" id="media-search" class="filter-search" placeholder="Search titles" aria-label="Search media by title" autocomplete="off" oninput="searchMedia(this.value)">
+        <span class="filter-group"><span class="src-meta">Source:</span>
         <select id="media-filter" onchange="filterMedia(this.value)">
           <option value="">All sources</option>%s
-        </select>
-        <span class="src-meta">Status:</span>
+        </select></span>
+        <span class="filter-group"><span class="src-meta">Status:</span>
         <select id="media-status-filter" onchange="filterMediaStatus(this.value)">
           <option value="">All</option><option value="pending">Pending</option><option value="downloading">Downloading</option>
           <option value="done">Done</option><option value="failed">Failed</option><option value="missing">Missing</option>
-        </select>
+        </select></span>
+        <span class="filter-group"><span class="src-meta">Sort:</span>
+        <select id="media-sort" onchange="sortMedia(this.value)" title="Order the media list" aria-label="Sort media">
+          <option value="downloaded-desc">Downloaded (newest)</option>
+          <option value="downloaded-asc">Downloaded (oldest)</option>
+          <option value="title-asc">Title (A-Z)</option>
+          <option value="title-desc">Title (Z-A)</option>
+          <option value="duration-desc">Duration (longest)</option>
+          <option value="duration-asc">Duration (shortest)</option>
+        </select></span>
       </div>
     </div>
     <div id="media-tbody">%s</div>
+    <div id="media-no-match" class="empty-state" style="display:none"><div class="empty-icon">&#128269;</div><div class="empty-text">No media match</div><div class="empty-sub">Clear the search box or widen the source and status filters</div></div>
     <div class="pager" id="pager-media"></div>
   </div>
 </div>
@@ -1831,6 +1885,17 @@ function removeSchedule(btn,sourceId){
     }
   }).catch(e=>{toast('Network error','err');btn.disabled=false;});
 }
+function cmpText(a,b){
+  return String(a||'').localeCompare(String(b||''),undefined,{numeric:true,sensitivity:'base'});
+}
+// cmpNumber orders two numbers, but keeps 0 ("we do not know this value")
+// at the end of the list whichever way the sort runs. A media item with no
+// download time is not the oldest download, it is an unknown one.
+function cmpNumber(a,b,asc){
+  if((a===0)!==(b===0))return a===0?1:-1;
+  if(a!==b)return asc?a-b:b-a;
+  return 0;
+}
 function filterMedia(sourceId){
   sessionStorage.setItem('mediaFilter',sourceId);
   applyMediaFilters();
@@ -1839,16 +1904,92 @@ function filterMediaStatus(status){
   sessionStorage.setItem('mediaStatusFilter',status);
   applyMediaFilters();
 }
+let mediaSearchTimer=null;
+function searchMedia(q){
+  sessionStorage.setItem('mediaSearch',q||'');
+  clearTimeout(mediaSearchTimer);
+  mediaSearchTimer=setTimeout(applyMediaFilters,150);
+}
+function sortMedia(mode){
+  sessionStorage.setItem('mediaSort',mode||'downloaded-desc');
+  applyMediaSort();
+}
+function mediaSortCmp(mode){
+  return (a,b)=>{
+    const ta=a.dataset.title||'',tb=b.dataset.title||'';
+    if(mode==='title-asc')return cmpText(ta,tb);
+    if(mode==='title-desc')return cmpText(tb,ta);
+    if(mode==='duration-asc'||mode==='duration-desc'){
+      const c=cmpNumber(+(a.dataset.duration||0),+(b.dataset.duration||0),mode==='duration-asc');
+      if(c!==0)return c;
+      return cmpText(ta,tb);
+    }
+    const c=cmpNumber(+(a.dataset.downloaded||0),+(b.dataset.downloaded||0),mode==='downloaded-asc');
+    if(c!==0)return c;
+    return cmpText(ta,tb);
+  };
+}
 function applyMediaFilters(){
   const src=sessionStorage.getItem('mediaFilter')||'';
   const st=sessionStorage.getItem('mediaStatusFilter')||'';
+  const q=(sessionStorage.getItem('mediaSearch')||'').trim().toLowerCase();
+  let total=0,shown=0;
+  const match=el=>{
+    if(el.dataset.source===undefined)return true; // the "no media yet" placeholder
+    total++;
+    const ok=(src===''||el.dataset.source===src)&&(st===''||el.dataset.status===st)&&
+              (q===''||(el.dataset.title||'').toLowerCase().indexOf(q)>=0);
+    if(ok)shown++;
+    return ok;
+  };
   if(window.pagers&&window.pagers['media-tbody']){
-    window.pagers['media-tbody'].setFilter(el=>(src===''||el.dataset.source===src)&&(st===''||el.dataset.status===st));
+    window.pagers['media-tbody'].setFilter(match);
   }else{
     document.querySelectorAll('#media-tbody [data-source]').forEach(el=>{
-      el.style.display=((src===''||el.dataset.source===src)&&(st===''||el.dataset.status===st))?'':'none';
+      el.style.display=match(el)?'':'none';
     });
   }
+  const none=document.getElementById('media-no-match');
+  if(none)none.style.display=(total>0&&shown===0)?'':'none';
+}
+function applyMediaSort(){
+  const pager=window.pagers&&window.pagers['media-tbody'];
+  if(!pager)return;
+  pager.sortBy(mediaSortCmp(sessionStorage.getItem('mediaSort')||'downloaded-desc'));
+}
+function filterSources(kind){
+  sessionStorage.setItem('sourceKindFilter',kind||'');
+  applySourceFilters();
+}
+function sortSources(mode){
+  sessionStorage.setItem('sourceSort',mode||'created-desc');
+  applySourceFilters();
+}
+function sourceSortCmp(mode){
+  return (a,b)=>{
+    const ta=a.dataset.title||'',tb=b.dataset.title||'';
+    if(mode==='title-asc')return cmpText(ta,tb);
+    if(mode==='title-desc')return cmpText(tb,ta);
+    const c=cmpNumber(+(a.dataset.created||0),+(b.dataset.created||0),mode==='created-asc');
+    if(c!==0)return c;
+    return cmpText(ta,tb);
+  };
+}
+function applySourceFilters(){
+  const pager=window.pagers&&window.pagers['sources-list'];
+  if(!pager)return;
+  const kind=sessionStorage.getItem('sourceKindFilter')||'';
+  let total=0,shown=0;
+  pager.setFilter(el=>{
+    if(el.dataset.kind===undefined)return true; // the "no sources yet" placeholder
+    total++;
+    const ok=kind===''||el.dataset.kind===kind;
+    if(ok)shown++;
+    return ok;
+  });
+  pager.sortBy(sourceSortCmp(sessionStorage.getItem('sourceSort')||'created-desc'));
+  const none=document.getElementById('sources-no-match');
+  if(none)none.style.display=(total>0&&shown===0)?'':'none';
 }
 function filterTaskStatus(status){
   sessionStorage.setItem('taskStatusFilter',status);
@@ -2092,7 +2233,15 @@ function initPager(tbodyId,pagerId,defaultSize){
     next(){page++;render();},
     setSize(n){size=n;page=0;render();},
     refresh(){render();},
-    setFilter(fn){allRows().forEach(r=>{r.dataset.hidden=fn(r)?'':'1';});page=0;render();}
+    setFilter(fn){allRows().forEach(r=>{r.dataset.hidden=fn(r)?'':'1';});page=0;render();},
+    sortBy(cmp){
+      const rows=allRows();
+      rows.sort(cmp);
+      const frag=document.createDocumentFragment();
+      rows.forEach(r=>frag.appendChild(r));
+      tbody.appendChild(frag);
+      page=0;render();
+    }
   };
   if(!window.pagers)window.pagers={};
   window.pagers[tbodyId]=api;
@@ -2222,7 +2371,17 @@ window.onload=function(){
   if(mf){const el=document.getElementById('media-filter');if(el){el.value=mf;}}
   const msf=sessionStorage.getItem('mediaStatusFilter');
   if(msf){const el=document.getElementById('media-status-filter');if(el){el.value=msf;}}
-  if(mf||msf)applyMediaFilters();
+  const mq=sessionStorage.getItem('mediaSearch');
+  if(mq){const el=document.getElementById('media-search');if(el){el.value=mq;}}
+  const mso=sessionStorage.getItem('mediaSort');
+  if(mso){const el=document.getElementById('media-sort');if(el){el.value=mso;}}
+  applyMediaFilters();
+  applyMediaSort();
+  const skf=sessionStorage.getItem('sourceKindFilter');
+  if(skf){const el=document.getElementById('source-kind-filter');if(el){el.value=skf;}}
+  const sso=sessionStorage.getItem('sourceSort');
+  if(sso){const el=document.getElementById('source-sort');if(el){el.value=sso;}}
+  applySourceFilters();
   const tsf=sessionStorage.getItem('taskStatusFilter');
   if(tsf){const el=document.getElementById('task-status-filter');if(el){el.value=tsf;filterTaskStatus(tsf);}}
   %s
