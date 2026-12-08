@@ -171,6 +171,8 @@ The home page. Manage your YouTube sources.
 
 - **+ Create** — add a new source by URL or search YouTube by keywords
 - Each source card shows: title, type badge, URL, download progress bar
+- **Type filter** — show only channels, playlists, videos, or collections
+- **Sort** — by title (A–Z / Z–A) or by creation date (newest / oldest)
 - **Reindex** — scan for new videos (with optional date filter)
 - **Schedule** — set up recurring auto-scan (channel/playlist only)
 - **Retention** — set per-source cleanup policy (delete old downloaded media)
@@ -184,6 +186,8 @@ Browse all indexed videos with thumbnails.
 
 - **Download All** — start downloads for all pending/failed/missing media (respects source filter)
 - **Filter by source** and **filter by status** (Pending / Downloading / Done / Failed / Missing)
+- **Search titles** — type to narrow the list down to videos whose title contains the text
+- **Sort** — by download time (newest / oldest), title (A–Z / Z–A), or duration (longest / shortest)
 - **Pin** (star icon) — protect a video from auto-cleanup
 - **Download** / **Retry** / **Re-download** — per-video actions based on status
 - Click the media info area to **copy the file path** to clipboard

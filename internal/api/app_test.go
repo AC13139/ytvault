@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"ytvault/internal/models"
 )
 
 func newTestApp(t *testing.T) *App {
@@ -103,6 +105,55 @@ func TestIndexShowsSourceProfileDetails(t *testing.T) {
 		"Channel (pending index)",
 		"https://www.youtube.com/@SpeechLab-m7o",
 		"channel",
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("index missing %q", want)
+		}
+	}
+}
+
+func TestIndexExposesSourceAndMediaFilterSortControls(t *testing.T) {
+	app := newTestApp(t)
+	body := []byte(`{"kind":"channel","url":"http://www.youtube.com/@SpeechLab-m7o"}`)
+	postReq := httptest.NewRequest(http.MethodPost, "/api/v1/sources", bytes.NewReader(body))
+	postW := httptest.NewRecorder()
+	app.Routes().ServeHTTP(postW, postReq)
+	if postW.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body=%s", postW.Code, postW.Body.String())
+	}
+
+	srcs := app.store.ListSources()
+	if len(srcs) != 1 {
+		t.Fatalf("sources = %d, want 1", len(srcs))
+	}
+	if _, err := app.store.CreateMediaItems([]models.MediaItem{{
+		SourceID: srcs[0].ID,
+		VideoID:  "abc123",
+		Title:    "A & B <Test>",
+		Duration: 90,
+		Status:   models.MediaItemStatusDone,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	getW := httptest.NewRecorder()
+	app.Routes().ServeHTTP(getW, httptest.NewRequest(http.MethodGet, "/", nil))
+	if getW.Code != http.StatusOK {
+		t.Fatalf("index status = %d", getW.Code)
+	}
+	page := getW.Body.String()
+	for _, want := range []string{
+		`id="source-kind-filter"`,
+		`id="source-sort"`,
+		`id="sources-no-match"`,
+		`id="media-search"`,
+		`id="media-sort"`,
+		`id="media-no-match"`,
+		`data-kind="channel"`,
+		`data-created="`,
+		`data-title="A &amp; B &lt;Test&gt;"`,
+		`data-duration="90"`,
+		`data-downloaded="`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("index missing %q", want)

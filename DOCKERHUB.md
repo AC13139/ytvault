@@ -117,10 +117,10 @@ Browser extensions for exporting cookies:
 ## Web UI Guide
 
 ### Sources
-Manage your YouTube sources. Click **+ Create** to add a channel, playlist, or video by URL. Each source shows a progress bar (downloaded / indexed) and actions for reindexing, scheduling, retention, and cleanup.
+Manage your YouTube sources. Click **+ Create** to add a channel, playlist, or video by URL. Each source shows a progress bar (downloaded / indexed) and actions for reindexing, scheduling, retention, and cleanup. Filter the list by source type and sort it by title or creation date.
 
 ### Media Library
-Browse all videos with thumbnails. Filter by source or status. Download individual items or use **Download All** for batch operations. Pin important videos to protect them from auto-cleanup.
+Browse all videos with thumbnails. Filter by source or status, search titles by text, and sort by download time, title, or duration. Download individual items or use **Download All** for batch operations. Pin important videos to protect them from auto-cleanup.
 
 ### Tasks
 Monitor index and download operations. Start, stop, retry, or remove tasks. Bulk actions: stop all running, retry all failed, clear completed.

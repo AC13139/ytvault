@@ -204,6 +204,33 @@ func TestCreateMediaItems_Dedup(t *testing.T) {
 	}
 }
 
+func TestTogglePinLeavesUpdatedAtAlone(t *testing.T) {
+	s := newTestStore(t)
+	src, _ := createTestSource(t, s, "https://www.youtube.com/watch?v=abc123")
+	created, err := s.CreateMediaItems([]models.MediaItem{{
+		SourceID: src.ID, VideoID: "vid1", Title: "Video 1",
+		URL: "https://www.youtube.com/watch?v=vid1", Status: models.MediaItemStatusDone,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := s.GetMediaItem(created[0].ID)
+
+	pinned, err := s.TogglePin(created[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pinned {
+		t.Fatal("expected the item to be pinned")
+	}
+	// Pinning is a flag, not a download: the stamp the UI shows as the
+	// download date must not move, or the video jumps in the sorted list.
+	after, _ := s.GetMediaItem(created[0].ID)
+	if !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("UpdatedAt moved on pin: %v -> %v", before.UpdatedAt, after.UpdatedAt)
+	}
+}
+
 func TestCreateDownloadTask_Validation(t *testing.T) {
 	s := newTestStore(t)
 	src, _ := createTestSource(t, s, "https://www.youtube.com/watch?v=abc123")
