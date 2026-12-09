@@ -64,10 +64,14 @@ ARG DENO_SHA256_ARM64=d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361
 # apt's package lists and downloaded .debs live in BuildKit cache mounts, which
 # are reused between builds but are not part of the image layer — so the old
 # `rm -rf /var/lib/apt/lists` step is no longer needed.
+# iproute2 provides the `ip` command. A container that has to pick its own
+# default gateway (see docker-compose.prod.yml) needs it; the base image
+# (python:3.15-slim) does not ship it, so `ip route ...` would fail with
+# "ip: not found" and the container would exit 127 on startup.
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg wget nodejs unzip && \
+    apt-get install -y --no-install-recommends ffmpeg wget nodejs unzip iproute2 && \
     pip install --no-cache-dir "yt-dlp[default]==${YTDLP_VERSION}" && \
     if [ "$(yt-dlp --version)" != "${YTDLP_VERSION}" ]; then \
         echo "ERROR: yt-dlp is not ${YTDLP_VERSION}." >&2; \
