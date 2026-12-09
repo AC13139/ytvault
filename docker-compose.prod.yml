@@ -10,6 +10,12 @@ services:
       YTVAULT_DATA_PATH: /data/state.json
       YTVAULT_DOWNLOAD_PATH: /data/downloads
       YTVAULT_COOKIES_PATH: /data/cookies.txt
+      # Default route for the container's outbound traffic (YouTube, the PO
+      # token provider). It only takes effect when that address is on-link
+      # for the container, i.e. on a macvlan network attached to the LAN —
+      # a plain bridge cannot reach it and the container keeps the route
+      # Docker gave it. Override it in .env to send the traffic elsewhere.
+      YTVAULT_GATEWAY: "${YTVAULT_GATEWAY:-192.168.5.8}"
       # Uncomment to require HTTP Basic auth on every route except /healthz.
       # YTVAULT_AUTH_USER: admin
       # YTVAULT_AUTH_PASSWORD: change-me
@@ -17,6 +23,35 @@ services:
       # hitting the bot check. It is optional: without it the app behaves
       # exactly as before. See the README for the provider service.
       # YTVAULT_POT_PROVIDER_URL: http://bgutil:4416
+    # Rewriting the default route needs CAP_NET_ADMIN, and Docker puts that
+    # capability in the effective set only for a root process: for a
+    # non-root user the bounding set has it but CapEff is 0, and `ip route`
+    # then fails with EPERM. The container therefore starts as root and the
+    # command below drops back to the unprivileged ytvault user before the
+    # API starts.
+    user: "0:0"
+    cap_add:
+      - NET_ADMIN
+    command:
+      - /bin/sh
+      - -c
+      - |
+        gw="$$YTVAULT_GATEWAY"
+        prev="$$(ip route show default | head -n1)"
+        if [ -n "$$gw" ]; then
+          if ip route del default 2>/dev/null && ip route add default via "$$gw" 2>/dev/null; then
+            echo "ytvault: default route now via $$gw" >&2
+          else
+            echo "ytvault: cannot use $$gw as the gateway, keeping the previous route" >&2
+            [ -n "$$prev" ] && ip route replace $$prev 2>/dev/null || true
+          fi
+        fi
+        # HOME is still /root here: Docker derives it from the container's
+        # user, and the container runs as root. The app reads it (yt-dlp's
+        # plugin dir lives under it), so it has to point at the real home of
+        # the user the app drops down to.
+        export HOME="$$(getent passwd ytvault | cut -d: -f6)"
+        exec setpriv --reuid=ytvault --regid=ytvault --init-groups ytvault-api
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
