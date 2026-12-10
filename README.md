@@ -134,6 +134,13 @@ go run ./apps/api
 2. Go to [youtube.com](https://www.youtube.com) and **make sure you are logged in**
 3. Click the extension icon → Export → save the file
 
+> The extension is the only way on **Windows**: Chrome 127+ encrypts the login
+> cookies with App-Bound Encryption (`v20`), which yt-dlp cannot decrypt —
+> `--cookies-from-browser chrome` fails there with "Failed to decrypt with
+> DPAPI", even as Administrator. The extension reads the cookies inside the
+> browser, so it is unaffected. On macOS and Linux `--cookies-from-browser
+> chrome` still works.
+
 **Firefox:**
 
 1. Install [cookies.txt](https://addons.mozilla.org/en-US/firefox/addon/cookies-txt/) add-on
