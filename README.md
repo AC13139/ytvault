@@ -83,7 +83,7 @@ from. Set it in `.env`:
 
 ```bash
 # .env
-YTVAULT_GATEWAY=192.168.5.8
+YTVAULT_GATEWAY=192.168.1.1
 ```
 
 The gateway has to be on-link for the container, so this needs a network
