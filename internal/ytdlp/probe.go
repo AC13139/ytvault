@@ -38,7 +38,8 @@ func ProbeVideo(videoURL string) (ProbeInfo, error) {
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	cmd, cleanup := ytdlpCmd(ctx, args)
+	defer cleanup()
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
