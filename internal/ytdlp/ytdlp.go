@@ -92,6 +92,18 @@ func withCookieCopy(args []string) ([]string, func()) {
 	return out, cleanup
 }
 
+// ytdlpCmd builds a yt-dlp command. Every run goes through it, so no call
+// site can hand yt-dlp the user's cookie file by accident: yt-dlp writes its
+// jar back to whatever path it is given, and a run that gets a bot check
+// saves a visitor jar over the login session.
+//
+// The returned cleanup must run after the command has finished — the copy
+// has to outlive the process that is writing to it.
+func ytdlpCmd(ctx context.Context, args []string) (*exec.Cmd, func()) {
+	args, cleanup := withCookieCopy(args)
+	return exec.CommandContext(ctx, "yt-dlp", args...), cleanup
+}
+
 // baseArgs returns common yt-dlp arguments (JS runtime, cookies).
 //
 // The JavaScript runtime is not hardcoded to node: yt-dlp needs a runtime it
@@ -307,7 +319,8 @@ func indexFlat(url string) (string, string, []VideoInfo, error) {
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	cmd, cleanup := ytdlpCmd(ctx, args)
+	defer cleanup()
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -379,7 +392,8 @@ func Search(query string, limit int) ([]SearchResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	cmd, cleanup := ytdlpCmd(ctx, args)
+	defer cleanup()
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -447,7 +461,8 @@ func indexFlatWithLimit(url, dateAfter string) (string, string, []VideoInfo, err
 		"--playlist-items", fmt.Sprintf("1:%d", limit),
 		url,
 	)
-	cmd := exec.Command("yt-dlp", args...)
+	cmd, cleanup := ytdlpCmd(context.Background(), args)
+	defer cleanup()
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -515,7 +530,8 @@ func FetchPosterURL(url string) (string, error) {
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	cmd, cleanup := ytdlpCmd(ctx, args)
+	defer cleanup()
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("yt-dlp: %w", err)
@@ -551,7 +567,8 @@ func indexWithDateFilter(url, dateAfter string) (string, string, []VideoInfo, er
 	// 5 minute timeout — full extraction is slow but shouldn't take forever
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	cmd, cleanup := ytdlpCmd(ctx, args)
+	defer cleanup()
 	out, err := cmd.CombinedOutput()
 	// --break-on-reject causes a non-zero exit code; that's expected.
 	// Only fail if there's no output at all.
@@ -665,9 +682,8 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 // runYTDLP runs yt-dlp and returns its output, its error output, and the
 // failure when there was one.
 func runYTDLP(ctx context.Context, args []string) (stdout, stderr string, err error) {
-	args, cleanup := withCookieCopy(args)
+	cmd, cleanup := ytdlpCmd(ctx, args)
 	defer cleanup()
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -704,9 +720,8 @@ func ValidateCookies(cookiesFile string) error {
 	// The validation runs against the file the user uploaded, and yt-dlp
 	// would write its jar back over it. A validation that fails because of
 	// a bot check must not cost the user their login session.
-	args, cleanup := withCookieCopy(args)
+	cmd, cleanup := ytdlpCmd(ctx, args)
 	defer cleanup()
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
