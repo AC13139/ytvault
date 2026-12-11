@@ -33,10 +33,14 @@ type Worker struct {
 	// two sources organized at the same moment cannot be given the same
 	// one.
 	seriesMu sync.Mutex
-	// lastDownloadAt is when the last download was started. The next one
-	// waits a little: YouTube counts the requests of a session, and a burst
-	// of them is what gets it limited (Issue #28).
-	lastDownloadAt time.Time
+	// nextDownloadAt is the earliest moment the next download may start.
+	// YouTube counts the requests of a session, and a burst of them is what
+	// gets it limited (Issue #28), so two downloads must not begin at the
+	// same time. It is a watermark: it only moves forward, and a worker
+	// reserves its slot under the lock before it waits, so two workers
+	// arriving together queue behind each other instead of starting
+	// together (Issue #28).
+	nextDownloadAt time.Time
 	// rateLimitUntil is when the session may be talked to again. It is set
 	// when YouTube limits the session, and lengthened when it happens again.
 	rateLimitUntil   time.Time
@@ -487,15 +491,28 @@ const (
 )
 
 // waitDownloadPause waits until the previous download is old enough for the
-// next one to start.
+// next one to start, and reserves the slot while it waits.
+//
+// The reservation is what makes the pause hold. Two workers that arrive at
+// the same time used to read the same old timestamp, wait the same time and
+// then start together — a burst of two requests, which is what gets a
+// session limited (Issue #28). Reserving the slot under the lock makes the
+// second one queue behind the first.
 func (w *Worker) waitDownloadPause(ctx context.Context) error {
+	pause := downloadPause + time.Duration(rand.Int63n(int64(downloadPauseJitter)))
+
 	w.mu.Lock()
-	last := w.lastDownloadAt
-	w.mu.Unlock()
-	if last.IsZero() {
-		return nil
+	now := time.Now()
+	start := now
+	if w.nextDownloadAt.After(start) {
+		start = w.nextDownloadAt
 	}
-	wait := downloadPause + time.Duration(rand.Int63n(int64(downloadPauseJitter))) - time.Since(last)
+	// The next worker has to wait for this one, so the watermark moves on by
+	// the pause.
+	w.nextDownloadAt = start.Add(pause)
+	w.mu.Unlock()
+
+	wait := start.Sub(now)
 	if wait <= 0 {
 		return nil
 	}
@@ -510,7 +527,11 @@ func (w *Worker) waitDownloadPause(ctx context.Context) error {
 // noteDownloadStarted records that a download is starting.
 func (w *Worker) noteDownloadStarted() {
 	w.mu.Lock()
-	w.lastDownloadAt = time.Now()
+	// The watermark only moves forward: a worker that is already waiting has
+	// reserved its slot, and this must not hand that slot back.
+	if earliest := time.Now().Add(downloadPause); earliest.After(w.nextDownloadAt) {
+		w.nextDownloadAt = earliest
+	}
 	w.mu.Unlock()
 }
 

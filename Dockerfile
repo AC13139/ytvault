@@ -1,5 +1,8 @@
 # ── Build stage ────────────────────────────────────────────────────────────────
-FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
+# Pinned to a patched Go: 1.27.0–1.27.4 carry GO-2026-7049/7051/7052 in
+# net/http, and the "1.27" tag floats, so the build would depend on when
+# it ran. Bump this when bumping the toolchain.
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
