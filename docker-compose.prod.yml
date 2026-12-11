@@ -14,8 +14,9 @@ services:
       # token provider). It only takes effect when that address is on-link
       # for the container, i.e. on a macvlan network attached to the LAN —
       # a plain bridge cannot reach it and the container keeps the route
-      # Docker gave it. Override it in .env to send the traffic elsewhere.
-      YTVAULT_GATEWAY: "${YTVAULT_GATEWAY:-192.168.5.8}"
+      # Docker gave it. The value below is an example: set your own router
+      # in .env to send the traffic elsewhere.
+      YTVAULT_GATEWAY: "${YTVAULT_GATEWAY:-192.168.1.1}"
       # Uncomment to require HTTP Basic auth on every route except /healthz.
       # YTVAULT_AUTH_USER: admin
       # YTVAULT_AUTH_PASSWORD: change-me
@@ -36,6 +37,21 @@ services:
       - /bin/sh
       - -c
       - |
+        # The PO token provider lives in the same network namespace, but it
+        # starts as its own container and may not be listening yet. The app
+        # probes the provider once at startup and then trusts the answer for
+        # five minutes, so wait for it here instead of losing the provider
+        # for that whole window.
+        if [ -n "$$YTVAULT_POT_PROVIDER_URL" ]; then
+            i=0
+            while [ $$i -lt 30 ]; do
+                if wget -q -T 2 -O /dev/null http://127.0.0.1:4416/ping; then
+                    break
+                fi
+                i=$$((i + 1))
+                sleep 1
+            done
+        fi
         gw="$$YTVAULT_GATEWAY"
         prev="$$(ip route show default | head -n1)"
         if [ -n "$$gw" ]; then
@@ -65,6 +81,15 @@ services:
   # "Sign in to confirm you're not a bot". Uncomment this service together
   # with YTVAULT_POT_PROVIDER_URL above.
   #
+  # It shares the API's network namespace, so the provider leaves through the
+  # same gateway as the app (YTVAULT_GATEWAY). That matters: the provider
+  # has to reach YouTube itself to mint a token, and the router that the
+  # provider's own network hands out is often the one YouTube resets.
+  #
+  # With this in place the URL above is http://127.0.0.1:4416 — the provider
+  # is in the same namespace, not on another network.
+  #
   # bgutil:
   #   image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
   #   restart: unless-stopped
+  #   network_mode: "service:api"
