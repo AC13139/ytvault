@@ -30,6 +30,68 @@ func cookiesPath() string {
 	return p
 }
 
+// cookiesCopy returns the path of a scratch copy of the user's cookie file
+// for yt-dlp to work on, together with a function that removes it.
+//
+// yt-dlp writes the cookie jar back to the file it was given. When YouTube
+// rejects the session — which is what a bot check means — the response
+// carries no login cookies, so the jar it saves is a plain visitor jar.
+// Writing that back over the uploaded file destroys the login session: the
+// next download has no cookies left to fail with, and the user has to
+// export them again. Working on a copy keeps the file the user uploaded
+// intact, so a failed download costs a retry and not the session.
+func cookiesCopy() (string, func(), error) {
+	src := cookiesPath()
+	if src == "" {
+		return "", func() {}, nil
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return "", func() {}, err
+	}
+	dir, err := os.MkdirTemp("", "ytvault-cookies-")
+	if err != nil {
+		return "", func() {}, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	dst := filepath.Join(dir, "cookies.txt")
+	if err := os.WriteFile(dst, data, 0o600); err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	return dst, cleanup, nil
+}
+
+// withCookieCopy replaces the --cookies argument in args with a scratch
+// copy of the cookie file, so that yt-dlp writes its jar back to the copy
+// and leaves the user's file alone. It returns the rewritten args and a
+// function that removes the copy.
+//
+// The copy is what yt-dlp reads, so a session that YouTube rejects costs
+// a retry instead of the login cookies the user exported.
+func withCookieCopy(args []string) ([]string, func()) {
+	cp := cookiesPath()
+	if cp == "" {
+		return args, func() {}
+	}
+	dst, cleanup, err := cookiesCopy()
+	if err != nil {
+		// Without a copy, yt-dlp would still work — it just also writes
+		// back to the user's file. Keep the run going rather than failing
+		// the download over it.
+		log.Printf("ytdlp: cannot copy the cookie file, yt-dlp may rewrite it: %v", err)
+		return args, func() {}
+	}
+	out := make([]string, len(args))
+	copy(out, args)
+	for i := 0; i+1 < len(out); i++ {
+		if out[i] == "--cookies" && out[i+1] == cp {
+			out[i+1] = dst
+		}
+	}
+	return out, cleanup
+}
+
 // baseArgs returns common yt-dlp arguments (JS runtime, cookies).
 //
 // The JavaScript runtime is not hardcoded to node: yt-dlp needs a runtime it
@@ -603,6 +665,8 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 // runYTDLP runs yt-dlp and returns its output, its error output, and the
 // failure when there was one.
 func runYTDLP(ctx context.Context, args []string) (stdout, stderr string, err error) {
+	args, cleanup := withCookieCopy(args)
+	defer cleanup()
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
@@ -637,6 +701,11 @@ func ValidateCookies(cookiesFile string) error {
 		"--playlist-items", "1",
 		"https://www.youtube.com/feed/history",
 	)
+	// The validation runs against the file the user uploaded, and yt-dlp
+	// would write its jar back over it. A validation that fails because of
+	// a bot check must not cost the user their login session.
+	args, cleanup := withCookieCopy(args)
+	defer cleanup()
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
