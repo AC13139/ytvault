@@ -41,6 +41,9 @@ type Worker struct {
 	// arriving together queue behind each other instead of starting
 	// together (Issue #28).
 	nextDownloadAt time.Time
+	// pendingStartAt is the slot the next waiting download reserved for
+	// itself. It is what the Tasks view counts down to.
+	pendingStartAt time.Time
 	// rateLimitUntil is when the session may be talked to again. It is set
 	// when YouTube limits the session, and lengthened when it happens again.
 	rateLimitUntil   time.Time
@@ -126,6 +129,15 @@ func (w *Worker) StartTask(taskID string) (models.Task, error) {
 	if task.Status != models.TaskStatusQueued {
 		return models.Task{}, fmt.Errorf("task %s is %s, not queued", taskID, task.Status)
 	}
+	// A task that is already dispatched keeps its status queued while it
+	// waits for a slot, so a second start would run the same download
+	// twice.
+	w.mu.Lock()
+	_, dispatched := w.cancels[taskID]
+	w.mu.Unlock()
+	if dispatched {
+		return models.Task{}, fmt.Errorf("task %s is already running or queued", taskID)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w.mu.Lock()
 	w.cancels[taskID] = cancel
@@ -175,11 +187,24 @@ func (w *Worker) execute(ctx context.Context, task models.Task) {
 			execErr = fmt.Errorf("cancelled while waiting for download slot")
 		}
 		if execErr == nil {
-			// Now we have the slot — mark as running
-			if _, err := w.store.MarkTaskRunning(task.ID); err != nil {
-				log.Printf("worker: mark running %s: %v", task.ID, err)
+			// A session that YouTube limited must not be talked to again
+			// before it has cooled down (Issue #28).
+			if err := w.rateLimitWait(); err != nil {
+				execErr = err
+			} else if err := w.waitDownloadPause(ctx); err != nil {
+				// Pause between two downloads, so the requests of a
+				// batch do not arrive as one burst (Issue #28).
+				execErr = err
+			} else {
+				// The slot is ours and the interval has passed: the
+				// task runs from here on. A task that is still waiting
+				// its turn stays queued, so the Tasks view can say
+				// when it will start.
+				if _, err := w.store.MarkTaskRunning(task.ID); err != nil {
+					log.Printf("worker: mark running %s: %v", task.ID, err)
+				}
+				execErr = w.runDownload(ctx, task)
 			}
-			execErr = w.runDownload(ctx, task)
 		}
 	case "reorganize":
 		// One-time library migration (Issue #15). No download semaphore —
@@ -341,16 +366,7 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	// A session that YouTube limited must not be talked to again before it
 	// has cooled down. The queue waits instead of hammering the same block
 	// (Issue #28).
-	if until, paused := w.rateLimitPause(); paused {
-		return &ytdlp.Error{
-			Kind: ytdlp.KindRateLimit,
-			Msg: fmt.Sprintf("YouTube 对这次会话限流了。队列已暂停，%s 之后再继续。",
-				until.Format("2006-01-02 15:04:05")),
-		}
-	}
-	// Pause between two downloads, so the requests of a batch do not
-	// arrive as one burst (Issue #28).
-	if err := w.waitDownloadPause(ctx); err != nil {
+	if err := w.rateLimitWait(); err != nil {
 		return err
 	}
 	// A PO token provider that comes up after the app started is worth
@@ -469,17 +485,42 @@ func failureCode(err error) string {
 	return "execution_failed"
 }
 
-// downloadPause is the pause between two yt-dlp runs, and downloadPauseJitter
-// the spread around it. YouTube throttles a session by the number of
-// requests it sees; a queue that empties itself in seconds is what got a
-// production session limited for an hour (Issue #28).
+// downloadPause is the default pause between two yt-dlp runs, and
+// downloadPauseJitter the spread around it. YouTube throttles a session by
+// the number of requests it sees; a queue that empties itself in seconds is
+// what got a production session limited for an hour (Issue #28).
 //
 // The wiki asks for 5 to 10 seconds between downloads, so the pause is five
-// seconds plus up to five of jitter.
+// seconds plus up to five of jitter. The base is configurable (Settings →
+// Download interval); these are the values a fresh install uses.
 const (
 	downloadPause       = 5 * time.Second
 	downloadPauseJitter = 5 * time.Second
 )
+
+// downloadInterval returns the gap between two yt-dlp runs. The base is the
+// configured interval; the jitter is added on top so a batch of downloads
+// does not arrive as a metronome.
+//
+// The jitter never exceeds the base, so a one second setting stays under
+// two seconds and the default keeps the five to ten seconds the wiki asks
+// for.
+func (w *Worker) downloadInterval() time.Duration {
+	base := downloadPause
+	if w.store != nil {
+		if secs := w.store.GetConfig().DownloadIntervalSeconds; secs > 0 {
+			base = time.Duration(secs) * time.Second
+		}
+	}
+	jitter := base
+	if jitter > downloadPauseJitter {
+		jitter = downloadPauseJitter
+	}
+	if jitter <= 0 {
+		return base
+	}
+	return base + time.Duration(rand.Int63n(int64(jitter)))
+}
 
 // rateLimitCooldown is how long the session is left alone after YouTube
 // limits it, and rateLimitCooldownMax the longest pause. The limit lasts "up
@@ -499,7 +540,7 @@ const (
 // session limited (Issue #28). Reserving the slot under the lock makes the
 // second one queue behind the first.
 func (w *Worker) waitDownloadPause(ctx context.Context) error {
-	pause := downloadPause + time.Duration(rand.Int63n(int64(downloadPauseJitter)))
+	pause := w.downloadInterval()
 
 	w.mu.Lock()
 	now := time.Now()
@@ -510,6 +551,12 @@ func (w *Worker) waitDownloadPause(ctx context.Context) error {
 	// The next worker has to wait for this one, so the watermark moves on by
 	// the pause.
 	w.nextDownloadAt = start.Add(pause)
+	// The slot reserved here is the one the queue counts down to. A later
+	// reservation is further out, so it never replaces an earlier one that
+	// is still ahead of us.
+	if w.pendingStartAt.IsZero() || !w.pendingStartAt.After(now) || start.Before(w.pendingStartAt) {
+		w.pendingStartAt = start
+	}
 	w.mu.Unlock()
 
 	wait := start.Sub(now)
@@ -526,13 +573,43 @@ func (w *Worker) waitDownloadPause(ctx context.Context) error {
 
 // noteDownloadStarted records that a download is starting.
 func (w *Worker) noteDownloadStarted() {
+	base := downloadPause
+	if w.store != nil {
+		if secs := w.store.GetConfig().DownloadIntervalSeconds; secs > 0 {
+			base = time.Duration(secs) * time.Second
+		}
+	}
 	w.mu.Lock()
 	// The watermark only moves forward: a worker that is already waiting has
 	// reserved its slot, and this must not hand that slot back.
-	if earliest := time.Now().Add(downloadPause); earliest.After(w.nextDownloadAt) {
+	if earliest := time.Now().Add(base); earliest.After(w.nextDownloadAt) {
 		w.nextDownloadAt = earliest
 	}
 	w.mu.Unlock()
+}
+
+// NextDownloadStart reports when the next queued download is expected to
+// begin: the slot it reserved, or the end of a rate-limit cooldown,
+// whichever is later. A zero time means the next download may start now.
+//
+// The Tasks view counts down to this moment, so a queue that is waiting for
+// its turn says so instead of looking stuck.
+func (w *Worker) NextDownloadStart() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := time.Now()
+	// The slot a waiting download reserved is the earliest one there is.
+	next := w.nextDownloadAt
+	if p := w.pendingStartAt; p.After(now) && p.Before(next) {
+		next = p
+	}
+	if rl := w.rateLimitUntil; rl.After(next) {
+		next = rl
+	}
+	if !next.After(now) {
+		return time.Time{}
+	}
+	return next
 }
 
 // noteRateLimit records that YouTube limited the session and lengthens the
@@ -562,6 +639,20 @@ func (w *Worker) rateLimitPause() (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return w.rateLimitUntil, true
+}
+
+// rateLimitWait returns the error a download has to fail with while the
+// session is cooling down, and nil when the session may be talked to.
+func (w *Worker) rateLimitWait() error {
+	until, paused := w.rateLimitPause()
+	if !paused {
+		return nil
+	}
+	return &ytdlp.Error{
+		Kind: ytdlp.KindRateLimit,
+		Msg: fmt.Sprintf("YouTube 对这次会话限流了。队列已暂停，%s 之后再继续。",
+			until.Format("2006-01-02 15:04:05")),
+	}
 }
 
 // isRateLimited reports whether a failure is YouTube limiting the session.

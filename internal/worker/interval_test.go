@@ -1,0 +1,149 @@
+package worker
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"ytvault/internal/models"
+	"ytvault/internal/store"
+)
+
+func newTestWorker(t *testing.T) (*Worker, *store.Store) {
+	t.Helper()
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(s, t.TempDir()), s
+}
+
+// TestDownloadIntervalFollowsTheConfig: the gap between two yt-dlp runs is
+// the configured interval, so a user can slow the queue down (Issue #28).
+func TestDownloadIntervalFollowsTheConfig(t *testing.T) {
+	w, s := newTestWorker(t)
+
+	if err := s.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.downloadInterval(); got < time.Second || got > 2*time.Second {
+		t.Fatalf("the interval is %s, want between 1s and 2s", got)
+	}
+
+	if err := s.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 30}); err != nil {
+		t.Fatal(err)
+	}
+	got := w.downloadInterval()
+	if got < 30*time.Second || got > 35*time.Second {
+		t.Fatalf("the interval is %s, want between 30s and 35s", got)
+	}
+}
+
+// TestDownloadIntervalDefaultsToFiveSeconds: a worker without a config keeps
+// the gap the app used before the setting existed.
+func TestDownloadIntervalDefaultsToFiveSeconds(t *testing.T) {
+	w := &Worker{}
+	got := w.downloadInterval()
+	if got < downloadPause || got > downloadPause+downloadPauseJitter {
+		t.Fatalf("the interval is %s, want between %s and %s", got, downloadPause, downloadPause+downloadPauseJitter)
+	}
+}
+
+// TestNextDownloadStartReportsTheReservedSlot: the queue has to be able to
+// say when the next download begins.
+func TestNextDownloadStartReportsTheReservedSlot(t *testing.T) {
+	w, s := newTestWorker(t)
+	if err := s.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 30}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nothing reserved yet: the next download may start now.
+	if got := w.NextDownloadStart(); !got.IsZero() {
+		t.Fatalf("next start = %s, want the zero time", got)
+	}
+
+	// A worker reserves a slot 30 seconds out and waits for it.
+	reserved := make(chan time.Time, 1)
+	go func() {
+		if err := w.waitDownloadPause(context.Background()); err != nil {
+			reserved <- time.Time{}
+			return
+		}
+		reserved <- time.Now()
+	}()
+
+	// The reservation is visible before the wait is over.
+	deadline := time.Now().Add(2 * time.Second)
+	var next time.Time
+	for time.Now().Before(deadline) {
+		next = w.NextDownloadStart()
+		if !next.IsZero() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if next.IsZero() {
+		t.Fatal("the queue does not know when the next download starts")
+	}
+	if left := time.Until(next); left <= 0 || left > 36*time.Second {
+		t.Fatalf("the next download starts in %s, want within the 30s interval plus jitter", left)
+	}
+
+	// The wait itself is not part of the test's budget.
+	<-reserved
+}
+
+// TestNextDownloadStartWaitsForTheRateLimitCooldown: a session that YouTube
+// limited holds the queue back until it cools down.
+func TestNextDownloadStartWaitsForTheRateLimitCooldown(t *testing.T) {
+	w := &Worker{}
+	w.noteRateLimit()
+
+	next := w.NextDownloadStart()
+	if next.IsZero() {
+		t.Fatal("the queue does not know about the cooldown")
+	}
+	if left := time.Until(next); left <= 0 || left > rateLimitCooldown {
+		t.Fatalf("the cooldown ends in %s, want within %s", left, rateLimitCooldown)
+	}
+}
+
+// TestStartTaskRefusesADispatchedTask: a task that waits for its slot keeps
+// the queued status, so a second start must not run it twice.
+func TestStartTaskRefusesADispatchedTask(t *testing.T) {
+	w, s := newTestWorker(t)
+	if err := s.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 300}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := s.AddVideoToCollection(src.ID, "vid1", "One", "https://www.youtube.com/watch?v=one", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateDownloadTask(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := w.StartTask(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.StartTask(task.ID); err == nil {
+		t.Fatal("the task was dispatched twice")
+	}
+
+	// Stop the download, and wait for it to be gone, so the test does not
+	// leave a goroutine writing to the temporary state file.
+	_ = w.CancelTask(task.ID)
+	for i := 0; i < 200; i++ {
+		if err := w.CancelTask(task.ID); err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the download did not stop")
+}

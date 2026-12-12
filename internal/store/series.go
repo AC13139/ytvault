@@ -160,6 +160,7 @@ func (s *Store) CreateReorganizeTask(sourceID string, dryRun bool) (models.Task,
 		Status:     models.TaskStatusQueued,
 		DryRun:     dryRun,
 		CreatedAt:  now,
+		UpdatedAt:  now,
 	}
 	s.nextTask++
 	s.state.Tasks = append([]models.Task{task}, s.state.Tasks...)

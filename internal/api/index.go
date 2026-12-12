@@ -312,6 +312,25 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	tasks := a.store.ListTasks()
 	schedules := a.store.ListSchedules()
 
+	// The queue countdown: how many downloads are waiting, how many are in
+	// flight, and when the next queued download may start.
+	var queuedDownloads, runningDownloads int
+	for _, t := range tasks {
+		if t.Type != "download" {
+			continue
+		}
+		switch t.Status {
+		case models.TaskStatusQueued:
+			queuedDownloads++
+		case models.TaskStatusRunning:
+			runningDownloads++
+		}
+	}
+	var nextStartUnix int64
+	if next := a.worker.NextDownloadStart(); !next.IsZero() {
+		nextStartUnix = next.Unix()
+	}
+
 	schedBySource := map[string]models.Schedule{}
 	for _, s := range schedules {
 		schedBySource[s.SourceID] = s
@@ -632,6 +651,14 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			}
 		}
 		createdAt := t.CreatedAt.UTC().Format("2006-01-02 15:04")
+		// The updated column is the moment the status last changed. A task
+		// stored before the field existed has no stamp, and says so.
+		updatedAt := "—"
+		updatedUnix := int64(0)
+		if !t.UpdatedAt.IsZero() {
+			updatedAt = t.UpdatedAt.UTC().Format("2006-01-02 15:04")
+			updatedUnix = t.UpdatedAt.Unix()
+		}
 		resultCell := ""
 		if t.Result != "" {
 			summary := html.EscapeString(reorganizeResultShort(t.Result))
@@ -641,18 +668,21 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			)
 		}
 		taskRows = append(taskRows, fmt.Sprintf(
-			`<tr data-status="%s"><td>%s</td><td title="%s">%s</td><td>%s</td><td class="src-meta">%s%s</td><td class="row-actions">%s</td></tr>`,
+			`<tr data-status="%s" data-title="%s" data-created="%d" data-updated="%d"><td>%s</td><td title="%s">%s</td><td>%s</td><td class="src-meta">%s%s</td><td class="src-meta">%s</td><td class="row-actions">%s</td></tr>`,
 			html.EscapeString(string(t.Status)),
+			html.EscapeString(entityName),
+			t.CreatedAt.Unix(), updatedUnix,
 			html.EscapeString(typeLabel),
 			html.EscapeString(entityName), html.EscapeString(entityName),
 			statusCell,
 			createdAt,
 			resultCell,
+			updatedAt,
 			action,
 		))
 	}
 	if len(taskRows) == 0 {
-		taskRows = []string{`<tr><td colspan="5"><div class="empty-state"><div class="empty-icon">&#9889;</div><div class="empty-text">All systems go</div><div class="empty-sub">No active tasks</div></div></td></tr>`}
+		taskRows = []string{`<tr><td colspan="6"><div class="empty-state"><div class="empty-icon">&#9889;</div><div class="empty-text">All systems go</div><div class="empty-sub">No active tasks</div></div></td></tr>`}
 	}
 
 	// ── Schedule rows ─────────────────────────────────────────────────────────
@@ -735,6 +765,7 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
   function poll(){
     const tab=location.hash.slice(1);
     if(tab==='settings'||tab==='cookies'||tab==='new')return setTimeout(poll,8000);
+    refreshTaskQueue();
     fetch('/api/v1/health-summary').then(r=>r.json()).then(d=>{
       const m=d.media||{};const t=d.tasks||{};
       const hasActive=(t.running||0)>0||(t.queued||0)>0||(m.downloading||0)>0;
@@ -1278,9 +1309,9 @@ tr[data-status="queued"] td{opacity:0.6}
   <h1 class="page-title">Tasks</h1>
   <div class="activity-river" id="activity-river" aria-label="System activity"><span class="sr-only" id="activity-label">No active tasks</span></div>
   <div class="card">
-    <div class="card-header"><span class="card-title">Tasks (%d)</span><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="task-status-filter" onchange="filterTaskStatus(this.value)" style="font-size:12px;padding:3px 6px;width:auto"><option value="">All</option><option value="queued">Queued</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option></select> <button class="btn-sm btn-orange" title="Cancel all running tasks" onclick="withLoading(this,stopRunningTasks)">Stop running</button><button class="btn-sm btn-blue" title="Retry all failed download tasks" onclick="withLoading(this,retryAllFailed)">Retry failed</button><button class="btn-sm btn-gray" title="Remove all succeeded and failed tasks" onclick="withLoading(this,clearCompletedTasks)">Clear completed</button></div></div>
+    <div class="card-header"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="card-title" id="task-card-title">Tasks (%d)</span><span id="task-queue-note" class="src-meta" data-next-start="%d" data-queued="%d" data-running="%d"></span></div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="task-status-filter" onchange="filterTaskStatus(this.value)" style="font-size:12px;padding:3px 6px;width:auto"><option value="">All</option><option value="queued">Queued</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option></select> <span class="filter-group"><span class="src-meta">Sort:</span><select id="task-sort" onchange="sortTasks(this.value)" title="Order the task list" aria-label="Sort tasks" style="font-size:12px;padding:3px 6px;width:auto"><option value="created-desc">Created (newest)</option><option value="created-asc">Created (oldest)</option><option value="updated-desc">Updated (newest)</option><option value="updated-asc">Updated (oldest)</option><option value="title-asc">Title (A-Z)</option><option value="title-desc">Title (Z-A)</option></select></span> <button class="btn-sm btn-orange" title="Cancel all running tasks" onclick="withLoading(this,stopRunningTasks)">Stop running</button><button class="btn-sm btn-blue" title="Retry all failed download tasks" onclick="withLoading(this,retryAllFailed)">Retry failed</button><button class="btn-sm btn-gray" title="Remove all succeeded and failed tasks" onclick="withLoading(this,clearCompletedTasks)">Clear completed</button></div></div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Type</th><th>Entity</th><th>Status</th><th>Created</th><th></th></tr></thead>
+      <thead><tr><th>Type</th><th>Entity</th><th>Status</th><th>Created</th><th>Updated</th><th></th></tr></thead>
       <tbody id="tasks-tbody">%s</tbody>
     </table></div>
     <div class="pager" id="pager-tasks"></div>
@@ -1439,6 +1470,20 @@ tr[data-status="queued"] td{opacity:0.6}
         <option value="5">5</option>
       </select>
     </div>
+    <div class="form-row">
+      <label>Download interval</label>
+      <select id="cfg-interval">
+        <option value="5">5 seconds</option>
+        <option value="10">10 seconds</option>
+        <option value="15">15 seconds</option>
+        <option value="30">30 seconds</option>
+        <option value="60">1 minute</option>
+        <option value="120">2 minutes</option>
+        <option value="300">5 minutes</option>
+        <option value="600">10 minutes</option>
+      </select>
+    </div>
+    <p class="src-meta" style="margin:0 0 10px 0">The gap between two yt-dlp runs. YouTube counts the requests of a session, and a burst of them is what gets the session limited — a longer interval means fewer videos per hour but a safer session.</p>
     <div class="form-row">
       <label>Default retention</label>
       <select id="cfg-retention">
@@ -2001,6 +2046,73 @@ function filterTaskStatus(status){
     });
   }
 }
+function sortTasks(mode){
+  sessionStorage.setItem('taskSort',mode||'created-desc');
+  applyTaskSort();
+}
+function taskSortCmp(mode){
+  return (a,b)=>{
+    // The empty-state row is not a task and carries no stamp.
+    if(a.dataset.created===undefined||b.dataset.created===undefined)return 0;
+    const ta=a.dataset.title||'',tb=b.dataset.title||'';
+    if(mode==='title-asc')return cmpText(ta,tb);
+    if(mode==='title-desc')return cmpText(tb,ta);
+    if(mode==='updated-asc'||mode==='updated-desc'){
+      const c=cmpNumber(+(a.dataset.updated||0),+(b.dataset.updated||0),mode==='updated-asc');
+      if(c!==0)return c;
+      return cmpText(ta,tb);
+    }
+    const c=cmpNumber(+(a.dataset.created||0),+(b.dataset.created||0),mode==='created-asc');
+    if(c!==0)return c;
+    return cmpText(ta,tb);
+  };
+}
+function applyTaskSort(){
+  const pager=window.pagers&&window.pagers['tasks-tbody'];
+  if(!pager)return;
+  pager.sortBy(taskSortCmp(sessionStorage.getItem('taskSort')||'created-desc'));
+}
+// The queue counts down to the moment the next queued download may start.
+// The download interval and a rate-limit cooldown are what hold it back
+// (Issue #28), so a queue that looks stuck can say how long it waits.
+let taskQueueTotal=-1;
+function fmtCountdown(sec){
+  sec=Math.max(0,Math.floor(sec));
+  if(sec<60)return sec+'s';
+  const m=Math.floor(sec/60),s=sec%%60;
+  if(m<60)return m+'m'+String(s).padStart(2,'0')+'s';
+  return Math.floor(m/60)+'h'+String(m%%60).padStart(2,'0')+'m';
+}
+function renderTaskQueue(){
+  const title=document.getElementById('task-card-title');
+  const note=document.getElementById('task-queue-note');
+  if(!title||!note)return;
+  if(taskQueueTotal>=0)title.textContent='Tasks ('+taskQueueTotal+')';
+  const queued=+(note.dataset.queued||0);
+  const running=+(note.dataset.running||0);
+  const target=+(note.dataset.nextStart||0);
+  if(queued>0&&running===0&&target>0){
+    const left=target-Math.floor(Date.now()/1000);
+    note.textContent=left>0?' - next queued task will start in '+fmtCountdown(left):' - next queued task is starting now';
+  }else{
+    note.textContent='';
+  }
+}
+async function refreshTaskQueue(){
+  try{
+    const res=await fetch('/api/v1/tasks/queue');
+    if(!res.ok)return;
+    const d=await res.json();
+    taskQueueTotal=(typeof d.total==='number')?d.total:-1;
+    const note=document.getElementById('task-queue-note');
+    if(note){
+      note.dataset.queued=d.queuedDownloads||0;
+      note.dataset.running=d.runningDownloads||0;
+      note.dataset.nextStart=d.nextStartAt?Math.floor(new Date(d.nextStartAt).getTime()/1000):0;
+    }
+    renderTaskQueue();
+  }catch(e){}
+}
 function viewMedia(sourceId){
   showTab('media');
   const f=document.getElementById('media-filter');
@@ -2258,11 +2370,20 @@ async function loadConfig(){
     const data=await res.json();
     document.getElementById('cfg-dldir').textContent=data.downloadDir||'—';
     const c=data.config||{};
-    const setSelect=(id,val)=>{const el=document.getElementById(id);for(let i=0;i<el.options.length;i++){if(el.options[i].value===val){el.selectedIndex=i;break;}}};
+    const setSelect=(id,val)=>{
+      const el=document.getElementById(id);if(!el)return;
+      for(let i=0;i<el.options.length;i++){if(el.options[i].value===val){el.selectedIndex=i;return;}}
+      // A value that is not one of the presets (set through the API) stays
+      // visible instead of silently falling back to the first option.
+      const opt=document.createElement('option');
+      opt.value=val;opt.textContent=(id==='cfg-interval')?val+' seconds':val;
+      el.appendChild(opt);el.selectedIndex=el.options.length-1;
+    };
     setSelect('cfg-folder',c.folderFormat||'channel');
     setSelect('cfg-file',c.fileFormat||'date_title');
     setSelect('cfg-format',c.videoFormat||'');
     setSelect('cfg-concurrent',String(c.maxConcurrent||1));
+    setSelect('cfg-interval',String(c.downloadIntervalSeconds||5));
     setSelect('cfg-retention',String(c.defaultRetentionDays||0));
     document.getElementById('cfg-pl-folder').checked=c.playlistFolderOverride!==false;
     document.getElementById('cfg-pl-file').checked=c.playlistFileOverride!==false;
@@ -2296,6 +2417,7 @@ async function saveConfig(){
     playlistFileOverride:document.getElementById('cfg-pl-file').checked,
     videoFormat:document.getElementById('cfg-format').value,
     maxConcurrent:parseInt(document.getElementById('cfg-concurrent').value)||1,
+    downloadIntervalSeconds:parseInt(document.getElementById('cfg-interval').value)||5,
     defaultRetentionDays:parseInt(document.getElementById('cfg-retention').value)||0,
     series:seriesConfigBody()
   };
@@ -2384,6 +2506,11 @@ window.onload=function(){
   applySourceFilters();
   const tsf=sessionStorage.getItem('taskStatusFilter');
   if(tsf){const el=document.getElementById('task-status-filter');if(el){el.value=tsf;filterTaskStatus(tsf);}}
+  const tso=sessionStorage.getItem('taskSort');
+  if(tso){const el=document.getElementById('task-sort');if(el){el.value=tso;}}
+  applyTaskSort();
+  renderTaskQueue();
+  setInterval(renderTaskQueue,1000);
   %s
 };
 window.onbeforeunload=function(){sessionStorage.setItem('scrollY',window.scrollY);};
@@ -2438,7 +2565,7 @@ window.onbeforeunload=function(){sessionStorage.setItem('scrollY',window.scrollY
 		collectionOpts.String(),                    // collection dropdown options
 		len(sources), strings.Join(sourceRows, ""), // sources tab: title, rows
 		len(allMedia), mediaFilterOptions, strings.Join(mediaRows, ""), // media tab
-		len(tasks), strings.Join(taskRows, ""), // tasks tab
+		len(tasks), nextStartUnix, queuedDownloads, runningDownloads, strings.Join(taskRows, ""), // tasks tab
 		len(schedules), strings.Join(schedRows, ""), // schedules tab
 		ckLoginWarning,                                // cookies tab: login warning banner
 		ckStatusBadge, ckPathDisplay, ckSize, ckMtime, // cookies tab: status, path, size, mtime
