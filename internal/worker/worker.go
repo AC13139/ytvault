@@ -493,6 +493,8 @@ func failureCode(err error) string {
 			return "extractor_internal"
 		case ytdlp.KindNetwork:
 			return "network"
+		case ytdlp.KindFormatUnavailable:
+			return "format_unavailable"
 		}
 	}
 	return "execution_failed"

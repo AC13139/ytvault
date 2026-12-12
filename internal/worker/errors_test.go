@@ -12,15 +12,16 @@ import (
 // (Issue #6).
 func TestFailureCode(t *testing.T) {
 	cases := map[ytdlp.Kind]string{
-		ytdlp.KindRateLimit: "rate_limited",
-		ytdlp.KindBotCheck:  "bot_check",
-		ytdlp.KindAgeGate:   "age_gate",
-		ytdlp.KindCaptcha:   "captcha",
-		ytdlp.KindAuth:      "auth_required",
-		ytdlp.KindUnavail:   "unavailable",
-		ytdlp.KindInternal:  "extractor_internal",
-		ytdlp.KindNetwork:   "network",
-		ytdlp.KindUnknown:   "execution_failed",
+		ytdlp.KindRateLimit:         "rate_limited",
+		ytdlp.KindBotCheck:          "bot_check",
+		ytdlp.KindAgeGate:           "age_gate",
+		ytdlp.KindCaptcha:           "captcha",
+		ytdlp.KindAuth:              "auth_required",
+		ytdlp.KindUnavail:           "unavailable",
+		ytdlp.KindInternal:          "extractor_internal",
+		ytdlp.KindNetwork:           "network",
+		ytdlp.KindFormatUnavailable: "format_unavailable",
+		ytdlp.KindUnknown:           "execution_failed",
 	}
 	for kind, want := range cases {
 		err := fmt.Errorf("download https://example.com: %w", &ytdlp.Error{Kind: kind, Msg: "m"})

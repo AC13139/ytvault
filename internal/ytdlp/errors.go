@@ -31,6 +31,9 @@ const (
 	KindInternal Kind = "extractor_internal"
 	// KindNetwork is a connection that failed.
 	KindNetwork Kind = "network"
+	// KindFormatUnavailable is a video that does not offer the format the
+	// request asked for.
+	KindFormatUnavailable Kind = "format_unavailable"
 )
 
 // Error is a yt-dlp failure with a classification and a message for the user.
@@ -88,6 +91,12 @@ func Classify(stderr string) Kind {
 	case contains(s, "timed out", "connection reset", "connection aborted",
 		"connection refused", "http error 5", "temporary failure in name resolution"):
 		return KindNetwork
+	case contains(s, "requested format is not available", "requested format not available"):
+		// The weakest signal comes last: a message can carry a bot check,
+		// an age gate or a login requirement along with it, and those say
+		// what the user has to do. A format that is not on offer only
+		// says that this attempt cannot work.
+		return KindFormatUnavailable
 	}
 	return KindUnknown
 }
@@ -104,15 +113,16 @@ func contains(s string, needles ...string) bool {
 
 // kindMessage is the sentence the user is shown for each kind.
 var kindMessage = map[Kind]string{
-	KindRateLimit: "YouTube 对这次会话限流了，最多持续一小时。队列会先停下，等冷却结束再继续。",
-	KindBotCheck:  "YouTube 拒绝了这次下载（机器人检测）。会话或出口 IP 被标记了：请重新导出 cookies，或等限流冷却后再试。",
-	KindAgeGate:   "这个视频有年龄限制，当前 cookies 没有通过年龄验证。",
-	KindCaptcha:   "YouTube 出了验证码：换一份 cookies 或稍后再试。",
-	KindAuth:      "YouTube 要求登录，请检查 cookies。",
-	KindUnavail:   "这个视频已经不可用（私有 / 已删除 / 会员专属）。",
-	KindInternal:  "yt-dlp 自身报错，不是这个视频的问题。",
-	KindNetwork:   "网络错误。",
-	KindUnknown:   "下载失败。",
+	KindRateLimit:         "YouTube 对这次会话限流了，最多持续一小时。队列会先停下，等冷却结束再继续。",
+	KindBotCheck:          "YouTube 拒绝了这次下载（机器人检测）。会话或出口 IP 被标记了：请重新导出 cookies，或等限流冷却后再试。",
+	KindAgeGate:           "这个视频有年龄限制，当前 cookies 没有通过年龄验证。",
+	KindCaptcha:           "YouTube 出了验证码：换一份 cookies 或稍后再试。",
+	KindAuth:              "YouTube 要求登录，请检查 cookies。",
+	KindUnavail:           "这个视频已经不可用（私有 / 已删除 / 会员专属）。",
+	KindInternal:          "yt-dlp 自身报错，不是这个视频的问题。",
+	KindNetwork:           "网络错误。",
+	KindFormatUnavailable: "这个视频没有可用的下载格式（请求的格式它没有提供）。",
+	KindUnknown:           "下载失败。",
 }
 
 // KindOf returns the kind of a failure, when it is one that yt-dlp
