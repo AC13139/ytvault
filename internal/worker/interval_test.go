@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,6 +49,55 @@ func TestDownloadIntervalDefaultsToFiveSeconds(t *testing.T) {
 	if got < downloadPause || got > downloadPause+downloadPauseJitter {
 		t.Fatalf("the interval is %s, want between %s and %s", got, downloadPause, downloadPause+downloadPauseJitter)
 	}
+}
+
+// TestStartTaskRefusesADoubleStartAtTheSameMoment: two starts that arrive
+// together must not both run the same download.
+func TestStartTaskRefusesADoubleStartAtTheSameMoment(t *testing.T) {
+	w, s := newTestWorker(t)
+	if err := s.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 300}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := s.AddVideoToCollection(src.ID, "vid1", "One", "https://www.youtube.com/watch?v=one", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateDownloadTask(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	started := 0
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := w.StartTask(task.ID); err == nil {
+				mu.Lock()
+				started++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if started != 1 {
+		t.Fatalf("%d starts went through, want exactly 1", started)
+	}
+
+	_ = w.CancelTask(task.ID)
+	for i := 0; i < 200; i++ {
+		if err := w.CancelTask(task.ID); err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the download did not stop")
 }
 
 // TestNextDownloadStartReportsTheReservedSlot: the queue has to be able to

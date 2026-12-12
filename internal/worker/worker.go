@@ -131,15 +131,15 @@ func (w *Worker) StartTask(taskID string) (models.Task, error) {
 	}
 	// A task that is already dispatched keeps its status queued while it
 	// waits for a slot, so a second start would run the same download
-	// twice.
-	w.mu.Lock()
-	_, dispatched := w.cancels[taskID]
-	w.mu.Unlock()
-	if dispatched {
-		return models.Task{}, fmt.Errorf("task %s is already running or queued", taskID)
-	}
+	// twice. The check and the booking happen under one lock, so two
+	// starts at the same moment cannot both get through.
 	ctx, cancel := context.WithCancel(context.Background())
 	w.mu.Lock()
+	if _, dispatched := w.cancels[taskID]; dispatched {
+		w.mu.Unlock()
+		cancel()
+		return models.Task{}, fmt.Errorf("task %s is already running or queued", taskID)
+	}
 	w.cancels[taskID] = cancel
 	w.mu.Unlock()
 	go func() {
