@@ -100,6 +100,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/sources/{id}/schedule", a.handleDeleteSchedule)
 	mux.HandleFunc("GET /api/v1/schedules", a.handleListSchedules)
 	mux.HandleFunc("GET /api/v1/tasks", a.handleListTasks)
+	mux.HandleFunc("GET /api/v1/tasks/queue", a.handleTaskQueueStatus)
 	mux.HandleFunc("POST /api/v1/tasks/{id}/run", a.handleRunTask)
 	mux.HandleFunc("POST /api/v1/tasks/{id}/start", a.handleStartTask)
 	mux.HandleFunc("DELETE /api/v1/sources/{id}", a.handleDeleteSource)
@@ -479,6 +480,62 @@ func (a *App) handleListTasks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": a.store.ListTasks()})
 }
 
+// taskQueueStatus describes what the download queue is doing, so the Tasks
+// view can say when the next queued task will start instead of looking
+// stuck.
+type taskQueueStatus struct {
+	Total              int    `json:"total"`
+	Queued             int    `json:"queued"`
+	Running            int    `json:"running"`
+	QueuedDownloads    int    `json:"queuedDownloads"`
+	RunningDownloads   int    `json:"runningDownloads"`
+	NextStartAt        string `json:"nextStartAt,omitempty"`
+	NextStartInSeconds int    `json:"nextStartInSeconds,omitempty"`
+	RateLimitedUntil   string `json:"rateLimitedUntil,omitempty"`
+	IntervalSeconds    int    `json:"intervalSeconds"`
+}
+
+// handleTaskQueueStatus reports the state of the download queue: how many
+// tasks wait, how many run, and when the next waiting download may start.
+func (a *App) handleTaskQueueStatus(w http.ResponseWriter, _ *http.Request) {
+	tasks := a.store.ListTasks()
+	status := taskQueueStatus{
+		Total:           len(tasks),
+		IntervalSeconds: a.store.GetConfig().DownloadIntervalSeconds,
+	}
+	for _, t := range tasks {
+		switch t.Status {
+		case models.TaskStatusQueued:
+			status.Queued++
+		case models.TaskStatusRunning:
+			status.Running++
+		}
+		if t.Type != "download" {
+			continue
+		}
+		switch t.Status {
+		case models.TaskStatusQueued:
+			status.QueuedDownloads++
+		case models.TaskStatusRunning:
+			status.RunningDownloads++
+		}
+	}
+	// A start is only promised when a download is actually waiting for
+	// one: an empty queue has nothing to count down to.
+	if status.QueuedDownloads > 0 {
+		if next := a.worker.NextDownloadStart(); !next.IsZero() {
+			status.NextStartAt = next.UTC().Format(time.RFC3339)
+			status.NextStartInSeconds = int(time.Until(next).Seconds())
+		}
+	}
+	// A session that YouTube limited is paused: the queue says so
+	// instead of promising a start that cannot happen.
+	if until, paused := a.worker.RateLimitUntil(); paused {
+		status.RateLimitedUntil = until.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
 // handleRunTask is the legacy stub endpoint kept for backward compatibility.
 func (a *App) handleRunTask(w http.ResponseWriter, r *http.Request) {
 	task, err := a.store.RunTask(r.PathValue("id"))
@@ -629,14 +686,15 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := a.store.GetConfig()
 	var patch struct {
-		FolderFormat           *string `json:"folderFormat"`
-		FileFormat             *string `json:"fileFormat"`
-		PlaylistFolderOverride *bool   `json:"playlistFolderOverride"`
-		PlaylistFileOverride   *bool   `json:"playlistFileOverride"`
-		VideoFormat            *string `json:"videoFormat"`
-		MaxConcurrent          *int    `json:"maxConcurrent"`
-		DefaultRetentionDays   *int    `json:"defaultRetentionDays"`
-		Series                 *models.SeriesSettings
+		FolderFormat            *string `json:"folderFormat"`
+		FileFormat              *string `json:"fileFormat"`
+		PlaylistFolderOverride  *bool   `json:"playlistFolderOverride"`
+		PlaylistFileOverride    *bool   `json:"playlistFileOverride"`
+		VideoFormat             *string `json:"videoFormat"`
+		MaxConcurrent           *int    `json:"maxConcurrent"`
+		DefaultRetentionDays    *int    `json:"defaultRetentionDays"`
+		DownloadIntervalSeconds *int    `json:"downloadIntervalSeconds"`
+		Series                  *models.SeriesSettings
 	}
 	if err := json.Unmarshal(raw, &patch); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -662,6 +720,14 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if v := patch.DefaultRetentionDays; v != nil {
 		cfg.DefaultRetentionDays = *v
+	}
+	if v := patch.DownloadIntervalSeconds; v != nil {
+		if *v < 1 || *v > store.MaxDownloadIntervalSeconds {
+			writeError(w, http.StatusBadRequest, "invalid_interval",
+				fmt.Sprintf("downloadIntervalSeconds must be between 1 and %d", store.MaxDownloadIntervalSeconds))
+			return
+		}
+		cfg.DownloadIntervalSeconds = *v
 	}
 	if _, present := fields["series"]; present {
 		cfg.Series = patch.Series // may be nil (explicit null) to disable
@@ -1134,10 +1200,13 @@ func (a *App) handleStopAllRunning(w http.ResponseWriter, _ *http.Request) {
 	tasks := a.store.ListTasks()
 	stopped := 0
 	for _, t := range tasks {
-		if t.Status == models.TaskStatusRunning {
-			if err := a.worker.CancelTask(t.ID); err == nil {
-				stopped++
-			}
+		// A task that waits for its turn keeps the queued status, so it
+		// has to be stopped by the worker, not by its status.
+		if t.Status != models.TaskStatusRunning && !a.worker.IsDispatched(t.ID) {
+			continue
+		}
+		if err := a.worker.CancelTask(t.ID); err == nil {
+			stopped++
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped})

@@ -225,6 +225,8 @@ Monitor all index and download operations.
 - **Retry** — re-queue a failed task
 - **Stop running** / **Retry failed** / **Clear completed** — bulk actions
 - Filter by status (Queued / Running / Succeeded / Failed)
+- Sort by created, updated or entry title
+- The title counts down to the next queued task while the queue waits for the download interval
 - Hover over a failed task's "details" link to see the error, click to copy
 
 ### Schedules
@@ -254,6 +256,7 @@ Configure download behavior and appearance.
 - **Playlist overrides** — use playlist name as folder, playlist index in filename
 - **Video quality** — Best MP4, Best any, 1080p, 720p, Audio only
 - **Max concurrent downloads** — 1 to 5 parallel downloads
+- **Download interval** — the gap between two yt-dlp runs (5 seconds to 10 minutes). A longer interval means fewer requests per hour and a session that is less likely to get rate-limited
 - **Default retention** — global cleanup policy (per-source can override)
 
 ---
@@ -464,6 +467,7 @@ docker compose exec ytvault nfoclean --root /downloads --state /data/state.json 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/tasks` | List all tasks |
+| `GET` | `/api/v1/tasks/queue` | Queue state: queued/running counts and when the next download starts |
 | `POST` | `/api/v1/tasks/{id}/start` | Start a queued task |
 | `POST` | `/api/v1/tasks/{id}/cancel` | Cancel a running task |
 | `POST` | `/api/v1/tasks/{id}/retry` | Retry a failed task |

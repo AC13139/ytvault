@@ -103,7 +103,10 @@ type Task struct {
 	ErrorCode    string     `json:"errorCode,omitempty"`
 	ErrorMessage string     `json:"errorMessage,omitempty"`
 	CreatedAt    time.Time  `json:"createdAt"`
-	CompletedAt  *time.Time `json:"completedAt,omitempty"`
+	// UpdatedAt is the moment the status last changed. It is zero for
+	// tasks that were stored before this field existed.
+	UpdatedAt   time.Time  `json:"updatedAt"`
+	CompletedAt *time.Time `json:"completedAt,omitempty"`
 }
 
 type MediaItemStatus string
@@ -159,16 +162,19 @@ type Schedule struct {
 
 // Config stores user-configurable settings with sensible defaults.
 type Config struct {
-	FolderFormat           string          `json:"folderFormat,omitempty"`           // folder naming preset key
-	FileFormat             string          `json:"fileFormat,omitempty"`             // file naming preset key
-	PlaylistFolderOverride bool            `json:"playlistFolderOverride,omitempty"` // use playlist name as folder for playlist sources
-	PlaylistFileOverride   bool            `json:"playlistFileOverride,omitempty"`   // use playlist index+title for playlist sources
-	FilenameTemplate       string          `json:"filenameTemplate,omitempty"`       // resolved yt-dlp output template
-	PlaylistTemplate       string          `json:"playlistTemplate,omitempty"`       // resolved template for playlist sources
-	VideoFormat            string          `json:"videoFormat,omitempty"`            // yt-dlp -f value
-	MaxConcurrent          int             `json:"maxConcurrent,omitempty"`          // max parallel downloads
-	DefaultRetentionDays   int             `json:"defaultRetentionDays,omitempty"`   // global default, 0 = keep forever
-	Series                 *SeriesSettings `json:"series,omitempty"`                 // global series defaults; nil = disabled
+	FolderFormat           string `json:"folderFormat,omitempty"`           // folder naming preset key
+	FileFormat             string `json:"fileFormat,omitempty"`             // file naming preset key
+	PlaylistFolderOverride bool   `json:"playlistFolderOverride,omitempty"` // use playlist name as folder for playlist sources
+	PlaylistFileOverride   bool   `json:"playlistFileOverride,omitempty"`   // use playlist index+title for playlist sources
+	FilenameTemplate       string `json:"filenameTemplate,omitempty"`       // resolved yt-dlp output template
+	PlaylistTemplate       string `json:"playlistTemplate,omitempty"`       // resolved template for playlist sources
+	VideoFormat            string `json:"videoFormat,omitempty"`            // yt-dlp -f value
+	MaxConcurrent          int    `json:"maxConcurrent,omitempty"`          // max parallel downloads
+	DefaultRetentionDays   int    `json:"defaultRetentionDays,omitempty"`   // global default, 0 = keep forever
+	// DownloadIntervalSeconds is the minimum gap between two yt-dlp runs,
+	// in seconds. 0 means "not set" and falls back to the default.
+	DownloadIntervalSeconds int             `json:"downloadIntervalSeconds,omitempty"`
+	Series                  *SeriesSettings `json:"series,omitempty"` // global series defaults; nil = disabled
 }
 
 type State struct {
