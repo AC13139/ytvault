@@ -40,7 +40,7 @@ Self-hosted YouTube archive system. Add channels, playlists, or individual video
 
 > **Docker is the recommended way to run YtVault.** The image includes all dependencies (yt-dlp, ffmpeg, Node.js, Python) pre-configured and supports `linux/amd64` and `linux/arm64`.
 >
-> **Tip:** For production use, pin a specific version tag (e.g. `ac13139/ytvault:1.3.3`) instead of `:latest`. The `:latest` tag updates on every commit to `main` and is also rebuilt weekly so base images and `yt-dlp` stay current — it may contain unreleased changes.
+> **Tip:** For production use, pin a specific version tag (e.g. `ac13139/ytvault:1.4.0`) instead of `:latest`. The `:latest` tag updates on every commit to `main` and is also rebuilt weekly so base images and `yt-dlp` stay current — it may contain unreleased changes.
 
 ### Docker Compose (recommended)
 
@@ -48,7 +48,7 @@ Self-hosted YouTube archive system. Add channels, playlists, or individual video
 # docker-compose.yml
 services:
   ytvault:
-    image: ac13139/ytvault:1.3.3  # pin version for stability; use :latest for newest
+    image: ac13139/ytvault:1.4.0  # pin version for stability; use :latest for newest
     ports:
       - "${YTVAULT_PORT:-8080}:8080"
     volumes:
@@ -65,7 +65,7 @@ Open **http://localhost:8080** in your browser.
 To pin a specific version:
 
 ```yaml
-image: ac13139/ytvault:1.3.3
+image: ac13139/ytvault:1.4.0
 ```
 
 To use a custom port, create a `.env` file:
@@ -306,7 +306,7 @@ yt-dlp at it.
 ```yaml
 services:
   api:
-    image: ac13139/ytvault:1.3.3
+    image: ac13139/ytvault:1.4.0
     environment:
       YTVAULT_POT_PROVIDER_URL: http://bgutil:4416
     # ...

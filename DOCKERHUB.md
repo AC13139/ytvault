@@ -67,10 +67,10 @@ docker compose up -d
 
 ```bash
 # Specific version
-docker pull ac13139/ytvault:1.3.3
+docker pull ac13139/ytvault:1.4.0
 
 # In docker-compose.yml
-image: ac13139/ytvault:1.3.3
+image: ac13139/ytvault:1.4.0
 ```
 
 ## Environment Variables
@@ -123,7 +123,7 @@ Manage your YouTube sources. Click **+ Create** to add a channel, playlist, or v
 Browse all videos with thumbnails. Filter by source or status, search titles by text, and sort by download time, title, or duration. Download individual items or use **Download All** for batch operations. Pin important videos to protect them from auto-cleanup.
 
 ### Tasks
-Monitor index and download operations. Start, stop, retry, or remove tasks. Bulk actions: stop all running, retry all failed, clear completed.
+Monitor index and download operations. Start, stop, retry, or remove tasks. Bulk actions: stop all running, retry all failed, clear completed. Sort by creation time, last change or title. While the queue waits for the download interval, the title counts down to the next task.
 
 ### Schedules
 Set up recurring scans. Edit interval, date filter, and auto-download inline — changes save automatically. Start/pause schedules without removing them.
@@ -132,7 +132,7 @@ Set up recurring scans. Edit interval, date filter, and auto-download inline —
 Upload and validate YouTube cookies. Status indicator shows Valid/Expired/Missing. Browser-specific setup guides included.
 
 ### Settings
-Choose theme (YouTube 2026 or Classic), configure download templates, video quality, concurrent downloads, and default retention policy.
+Choose theme (YouTube 2026 or Classic), configure download templates, video quality, concurrent downloads, the download interval between two yt-dlp runs, and default retention policy.
 
 ## Links
 
