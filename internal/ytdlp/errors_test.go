@@ -27,6 +27,7 @@ func TestClassify(t *testing.T) {
 		{"unavailable", "ERROR: [youtube] X: Video unavailable. This video is no longer available.", KindUnavail},
 		{"members only", "ERROR: [youtube] X: Join this channel to get access to members-only content.", KindUnavail},
 		{"format not available", "ERROR: [youtube] X: Requested format is not available. Use --list-formats for a list of available formats", KindFormatUnavailable},
+		{"format not available with a bot check", "ERROR: [youtube] X: Sign in to confirm you're not a bot. Requested format is not available.", KindBotCheck},
 		{"login required", "ERROR: [youtube] X: Sign in to confirm you’re not a bot. Use --cookies for the authentication.", KindBotCheck},
 		{"internal error", "ERROR: cannot access local variable 'new_player_ytcfg' where it is not associated with a value\nTraceback (most recent call last):", KindInternal},
 		{"attribute error", "ERROR: UnboundLocalError: local variable referenced before assignment", KindInternal},

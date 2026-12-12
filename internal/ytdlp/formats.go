@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
-	"strings"
 	"time"
 
 	"ytvault/internal/yt"
@@ -42,33 +40,29 @@ func (f formatInfo) hasAudio() bool { return f.ACodec != "" && f.ACodec != "none
 // listFormats returns the formats yt-dlp offers for a video.
 //
 // The same session and the same player client as the download are used, so
-// the list is the list the download was refused from.
+// the list is the list the download was refused from. The pacing of the
+// download path is kept: this is one more request to YouTube, and a burst
+// of them is what gets a session limited for an hour (Issue #28).
 func listFormats(ctx context.Context, videoURL, client string) ([]formatInfo, error) {
 	if err := yt.ValidateYouTubeURL(videoURL); err != nil {
 		return nil, fmt.Errorf("invalid video url: %w", err)
 	}
-	args := baseArgs()
+	args := downloadArgs()
 	if client != "" {
 		args = append(args, "--extractor-args", "youtube:player_client="+client)
 	}
 	args = append(args,
 		"--no-warnings",
 		"--skip-download",
-		"--print-json",
+		"-J",
 		"--socket-timeout", "30",
 		videoURL,
 	)
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	cmd, cleanup := ytdlpCmd(ctx, args)
-	defer cleanup()
-	out, err := cmd.Output()
+	out, stderr, err := runYTDLP(ctx, args)
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			stderr := strings.TrimSpace(string(exitErr.Stderr))
-			return nil, NewError(Classify(stderr), stderr, err)
-		}
-		return nil, fmt.Errorf("yt-dlp exec: %w", err)
+		return nil, NewError(Classify(stderr), stderr, err)
 	}
 	var entry struct {
 		Formats []formatInfo `json:"formats"`
@@ -76,7 +70,7 @@ func listFormats(ctx context.Context, videoURL, client string) ([]formatInfo, er
 			Formats []formatInfo `json:"formats"`
 		} `json:"entries"`
 	}
-	if err := json.Unmarshal(out, &entry); err != nil {
+	if err := json.Unmarshal([]byte(out), &entry); err != nil {
 		return nil, fmt.Errorf("parse format list: %w", err)
 	}
 	formats := entry.Formats

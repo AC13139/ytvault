@@ -673,8 +673,9 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 			return path, nil
 		}
 		log.Printf("ytdlp: the retry with an available format failed: %v", ferr)
-		// The reason the retry gives is the one the user can act on; the
-		// first reason stays in front, it is the root cause.
+		// The reason the retry gives is the one the user can act on. The
+		// stderr of the attempt that reported the format error stays in
+		// front: it is the root cause.
 		retryKind := KindFormatUnavailable
 		retryStderr := ferr.Error()
 		var yerr *Error
@@ -688,7 +689,7 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 		if retryStderr != "" && retryStderr != stderr {
 			msg = stderr + " | retry: " + retryStderr
 		}
-		return "", NewError(retryKind, msg, err)
+		return "", NewError(retryKind, msg, ferr)
 	}
 
 	return "", NewError(kind, stderr, err)

@@ -75,8 +75,6 @@ func Classify(stderr string) Kind {
 	switch {
 	case contains(s, "rate-limited by youtube", "http error 429"):
 		return KindRateLimit
-	case contains(s, "requested format is not available", "requested format not available"):
-		return KindFormatUnavailable
 	case contains(s, "not a bot"):
 		return KindBotCheck
 	case contains(s, "confirm your age", "age-restricted", "age restricted"):
@@ -93,6 +91,12 @@ func Classify(stderr string) Kind {
 	case contains(s, "timed out", "connection reset", "connection aborted",
 		"connection refused", "http error 5", "temporary failure in name resolution"):
 		return KindNetwork
+	case contains(s, "requested format is not available", "requested format not available"):
+		// The weakest signal comes last: a message can carry a bot check,
+		// an age gate or a login requirement along with it, and those say
+		// what the user has to do. A format that is not on offer only
+		// says that this attempt cannot work.
+		return KindFormatUnavailable
 	}
 	return KindUnknown
 }
