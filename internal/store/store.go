@@ -59,6 +59,7 @@ func (s *Store) recoverOrphans() {
 			s.state.Tasks[i].Status = models.TaskStatusFailed
 			s.state.Tasks[i].ErrorCode = "interrupted"
 			s.state.Tasks[i].ErrorMessage = "task was interrupted by server restart"
+			s.state.Tasks[i].UpdatedAt = now
 			s.state.Tasks[i].CompletedAt = &now
 			changed = true
 		}
@@ -102,6 +103,14 @@ func (s *Store) load() error {
 		fmt.Sscanf(task.ID, "task_%d", &n)
 		if n >= s.nextTask {
 			s.nextTask = n + 1
+		}
+	}
+	// Tasks stored before the updated-at field existed fall back to their
+	// creation time, so the task list can still be sorted by the last
+	// change.
+	for i := range s.state.Tasks {
+		if s.state.Tasks[i].UpdatedAt.IsZero() {
+			s.state.Tasks[i].UpdatedAt = s.state.Tasks[i].CreatedAt
 		}
 	}
 	for _, item := range s.state.MediaItems {
@@ -267,6 +276,7 @@ func (s *Store) CreateSource(kind models.SourceKind, profile yt.SourceProfile, d
 		AutoDownload: autoDownload,
 		DateAfter:    dateAfter,
 		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 	s.nextTask++
 	s.state.Sources = append(s.state.Sources, src)
@@ -402,6 +412,7 @@ func (s *Store) AddVideoToCollection(collectionID, videoID, videoTitle, videoURL
 			EntityID:   item.ID,
 			Status:     models.TaskStatusQueued,
 			CreatedAt:  now,
+			UpdatedAt:  now,
 		}
 		s.nextTask++
 		s.state.Tasks = append([]models.Task{task}, s.state.Tasks...)
@@ -479,6 +490,7 @@ func (s *Store) MarkTaskRunning(id string) (models.Task, error) {
 			return models.Task{}, &TaskNotRunnableError{ID: id, Status: task.Status}
 		}
 		task.Status = models.TaskStatusRunning
+		task.UpdatedAt = time.Now().UTC()
 		if err := s.saveLocked(); err != nil {
 			return models.Task{}, err
 		}
@@ -498,6 +510,7 @@ func (s *Store) SucceedTask(id string) error {
 		}
 		now := time.Now().UTC()
 		task.Status = models.TaskStatusSucceeded
+		task.UpdatedAt = now
 		task.CompletedAt = &now
 		return s.saveLocked()
 	}
@@ -515,6 +528,7 @@ func (s *Store) FailTask(id, code, message string) error {
 		}
 		now := time.Now().UTC()
 		task.Status = models.TaskStatusFailed
+		task.UpdatedAt = now
 		task.CompletedAt = &now
 		task.ErrorCode = code
 		task.ErrorMessage = message
@@ -550,11 +564,13 @@ func (s *Store) executeTask(id string, fail bool, failMeta ...string) (models.Ta
 		task.Status = models.TaskStatusRunning
 		task.ErrorCode = ""
 		task.ErrorMessage = ""
+		task.UpdatedAt = time.Now().UTC()
 		if err := s.saveLocked(); err != nil {
 			return models.Task{}, err
 		}
 
 		now := time.Now().UTC()
+		task.UpdatedAt = now
 		task.CompletedAt = &now
 		if fail {
 			task.Status = models.TaskStatusFailed
@@ -913,6 +929,7 @@ func (s *Store) CreateDownloadTask(mediaItemID string) (models.Task, error) {
 		EntityID:   mediaItemID,
 		Status:     models.TaskStatusQueued,
 		CreatedAt:  now,
+		UpdatedAt:  now,
 	}
 	s.nextTask++
 	s.state.Tasks = append([]models.Task{task}, s.state.Tasks...)
@@ -1005,6 +1022,7 @@ func (s *Store) createDownloadTasks(items []models.MediaItem, alreadyQueued map[
 				EntityID:   item.ID,
 				Status:     models.TaskStatusQueued,
 				CreatedAt:  now,
+				UpdatedAt:  now,
 			}
 			s.nextTask++
 			tasks = append(tasks, task)
@@ -1054,6 +1072,7 @@ func (s *Store) CreateIndexTask(sourceID string, autoDownload bool, dateAfter st
 		AutoDownload: autoDownload,
 		DateAfter:    dateAfter,
 		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 	s.nextTask++
 	s.state.Tasks = append([]models.Task{task}, s.state.Tasks...)
@@ -1078,6 +1097,7 @@ func (s *Store) RequeueTask(id string) (models.Task, error) {
 		task.Status = models.TaskStatusQueued
 		task.ErrorCode = ""
 		task.ErrorMessage = ""
+		task.UpdatedAt = time.Now().UTC()
 		task.CompletedAt = nil
 		if err := s.saveLocked(); err != nil {
 			return models.Task{}, err
@@ -1147,6 +1167,19 @@ const DefaultVideoFormat = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+best
 // value would exhaust the host.
 const MaxConcurrentLimit = 8
 
+// Download interval bounds. The interval is the minimum gap between two
+// yt-dlp runs: YouTube counts the requests of a session, and a burst of
+// them is what gets a session limited (Issue #28).
+const (
+	// DefaultDownloadIntervalSeconds is the gap the app used before the
+	// interval became configurable: five seconds, plus up to five of
+	// jitter.
+	DefaultDownloadIntervalSeconds = 5
+	// MaxDownloadIntervalSeconds is an hour, which is more than enough to
+	// stay under any rate limit.
+	MaxDownloadIntervalSeconds = 3600
+)
+
 // Folder naming presets (yt-dlp output template fragments)
 var FolderPresets = map[string]string{
 	"channel":       "%(uploader,channel,id)s",
@@ -1203,14 +1236,15 @@ func (s *Store) GetConfig() models.Config {
 	defer s.mu.RUnlock()
 	if s.state.Config == nil {
 		c := models.Config{
-			FolderFormat:           "channel",
-			FileFormat:             "date_title",
-			PlaylistFolderOverride: true,
-			PlaylistFileOverride:   true,
-			FilenameTemplate:       resolveTemplate("channel", "date_title"),
-			PlaylistTemplate:       resolvePlaylistTemplate(true, true, "channel", "date_title"),
-			VideoFormat:            DefaultVideoFormat,
-			MaxConcurrent:          1,
+			FolderFormat:            "channel",
+			FileFormat:              "date_title",
+			PlaylistFolderOverride:  true,
+			PlaylistFileOverride:    true,
+			FilenameTemplate:        resolveTemplate("channel", "date_title"),
+			PlaylistTemplate:        resolvePlaylistTemplate(true, true, "channel", "date_title"),
+			VideoFormat:             DefaultVideoFormat,
+			MaxConcurrent:           1,
+			DownloadIntervalSeconds: DefaultDownloadIntervalSeconds,
 		}
 		c.Series = defaultSeriesSettings()
 		return c
@@ -1232,6 +1266,14 @@ func (s *Store) GetConfig() models.Config {
 	}
 	if c.MaxConcurrent > MaxConcurrentLimit {
 		c.MaxConcurrent = MaxConcurrentLimit
+	}
+	// A stored config without the interval keeps the gap the app used
+	// before the setting existed.
+	if c.DownloadIntervalSeconds <= 0 {
+		c.DownloadIntervalSeconds = DefaultDownloadIntervalSeconds
+	}
+	if c.DownloadIntervalSeconds > MaxDownloadIntervalSeconds {
+		c.DownloadIntervalSeconds = MaxDownloadIntervalSeconds
 	}
 	c.Series = applySeriesDefaults(c.Series)
 	return c
@@ -1278,6 +1320,14 @@ func (s *Store) UpdateConfig(cfg models.Config) error {
 	defer s.mu.Unlock()
 	cfg.FilenameTemplate = resolveTemplate(cfg.FolderFormat, cfg.FileFormat)
 	cfg.PlaylistTemplate = resolvePlaylistTemplate(cfg.PlaylistFolderOverride, cfg.PlaylistFileOverride, cfg.FolderFormat, cfg.FileFormat)
+	// The interval is clamped here as well as on read, so the file holds
+	// the value the worker will actually use.
+	if cfg.DownloadIntervalSeconds <= 0 {
+		cfg.DownloadIntervalSeconds = DefaultDownloadIntervalSeconds
+	}
+	if cfg.DownloadIntervalSeconds > MaxDownloadIntervalSeconds {
+		cfg.DownloadIntervalSeconds = MaxDownloadIntervalSeconds
+	}
 	s.state.Config = &cfg
 	return s.saveLocked()
 }
