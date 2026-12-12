@@ -218,6 +218,109 @@ func fakeYTDLP(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
+// TestADispatchedTaskCanBeStoppedFromTheView: a task that waits for its
+// turn keeps the queued status, so the view has to offer a stop and not a
+// start that would be refused.
+func TestADispatchedTaskCanBeStoppedFromTheView(t *testing.T) {
+	fakeYTDLP(t)
+
+	app := newTestApp(t)
+	if err := app.store.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 300}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := app.store.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := app.store.CreateMediaItems([]models.MediaItem{
+		{SourceID: src.ID, VideoID: "vid1", Title: "One", URL: "https://www.youtube.com/watch?v=vid1", Status: models.MediaItemStatusPending},
+		{SourceID: src.ID, VideoID: "vid2", Title: "Two", URL: "https://www.youtube.com/watch?v=vid2", Status: models.MediaItemStatusPending},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tasks []models.Task
+	for _, item := range items {
+		task, err := app.store.CreateDownloadTask(item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks = append(tasks, task)
+		if _, err := app.worker.StartTask(task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() {
+		for _, task := range tasks {
+			_ = app.worker.CancelTask(task.ID)
+		}
+		// Wait for the downloads to be gone, so the test does not leave a
+		// goroutine writing to the temporary state file.
+		for i := 0; i < 200; i++ {
+			gone := true
+			for _, task := range tasks {
+				if err := app.worker.CancelTask(task.ID); err == nil {
+					gone = false
+				}
+			}
+			if gone {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	// Wait until the worker has picked both tasks up.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(app.worker.DispatchedTasks()) == len(tasks) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(app.worker.DispatchedTasks()) != len(tasks) {
+		t.Fatalf("dispatched = %d, want %d", len(app.worker.DispatchedTasks()), len(tasks))
+	}
+
+	pageW := httptest.NewRecorder()
+	app.Routes().ServeHTTP(pageW, httptest.NewRequest(http.MethodGet, "/", nil))
+	page := pageW.Body.String()
+	if !strings.Contains(page, `cancelTask('`+tasks[0].ID+`')`) {
+		t.Fatal("a dispatched task has no stop button")
+	}
+	if strings.Contains(page, `startTask('`+tasks[0].ID+`')`) {
+		t.Fatal("a dispatched task still offers a start")
+	}
+
+	// And the bulk stop reaches it.
+	stopW := httptest.NewRecorder()
+	app.Routes().ServeHTTP(stopW, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/stop-all", nil))
+	var stopped struct {
+		Stopped int `json:"stopped"`
+	}
+	if err := json.Unmarshal(stopW.Body.Bytes(), &stopped); err != nil {
+		t.Fatal(err)
+	}
+	if stopped.Stopped == 0 {
+		t.Fatal("the bulk stop did not reach the queued tasks")
+	}
+}
+
+// TestUpdateConfigRejectsAnAbsurdInterval: the setting is checked before it
+// is stored.
+func TestUpdateConfigRejectsAnAbsurdInterval(t *testing.T) {
+	app := newTestApp(t)
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(`{"downloadIntervalSeconds":0}`))
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body=%s, want 400", w.Code, w.Body.String())
+	}
+	if got := app.store.GetConfig().DownloadIntervalSeconds; got != 5 {
+		t.Fatalf("download interval = %d, want the default 5", got)
+	}
+}
+
 // TestUpdateConfigAcceptsTheDownloadInterval: the interval is a setting.
 func TestUpdateConfigAcceptsTheDownloadInterval(t *testing.T) {
 	app := newTestApp(t)

@@ -100,6 +100,57 @@ func TestStartTaskRefusesADoubleStartAtTheSameMoment(t *testing.T) {
 	t.Fatal("the download did not stop")
 }
 
+// TestAFailedTaskCanBeRetriedRightAway: the worker hands a finished task
+// back before the store writes the new status, so a retry that arrives in
+// that window is not refused.
+func TestAFailedTaskCanBeRetriedRightAway(t *testing.T) {
+	w, s := newTestWorker(t)
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := s.AddVideoToCollection(src.ID, "vid1", "One", "https://www.youtube.com/watch?v=one", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateDownloadTask(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The task is dispatched and then fails.
+	if _, err := w.StartTask(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		if got, ok := s.GetTask(task.ID); ok && got.Status == models.TaskStatusFailed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	got, ok := s.GetTask(task.ID)
+	if !ok || got.Status != models.TaskStatusFailed {
+		t.Fatalf("the task is %v, want failed", got)
+	}
+
+	// The retry is not refused, whatever the timing is.
+	if _, err := s.RequeueTask(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.StartTask(task.ID); err != nil {
+		t.Fatalf("the retry was refused: %v", err)
+	}
+
+	_ = w.CancelTask(task.ID)
+	for i := 0; i < 200; i++ {
+		if err := w.CancelTask(task.ID); err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the download did not stop")
+}
+
 // TestNextDownloadStartReportsTheReservedSlot: the queue has to be able to
 // say when the next download begins.
 func TestNextDownloadStartReportsTheReservedSlot(t *testing.T) {
@@ -144,18 +195,23 @@ func TestNextDownloadStartReportsTheReservedSlot(t *testing.T) {
 	<-reserved
 }
 
-// TestNextDownloadStartWaitsForTheRateLimitCooldown: a session that YouTube
-// limited holds the queue back until it cools down.
-func TestNextDownloadStartWaitsForTheRateLimitCooldown(t *testing.T) {
+// TestRateLimitCooldownIsReportedOnItsOwn: a session that YouTube limited
+// is paused, and the queue says so instead of promising a start.
+func TestRateLimitCooldownIsReportedOnItsOwn(t *testing.T) {
 	w := &Worker{}
 	w.noteRateLimit()
 
-	next := w.NextDownloadStart()
-	if next.IsZero() {
+	until, paused := w.RateLimitUntil()
+	if !paused {
 		t.Fatal("the queue does not know about the cooldown")
 	}
-	if left := time.Until(next); left <= 0 || left > rateLimitCooldown {
+	if left := time.Until(until); left <= 0 || left > rateLimitCooldown {
 		t.Fatalf("the cooldown ends in %s, want within %s", left, rateLimitCooldown)
+	}
+	// The pacing says nothing about the cooldown: a download that is
+	// limited fails, it does not start later.
+	if next := w.NextDownloadStart(); !next.IsZero() {
+		t.Fatalf("next start = %s, want none while the session is limited", next)
 	}
 }
 

@@ -59,6 +59,7 @@ func (s *Store) recoverOrphans() {
 			s.state.Tasks[i].Status = models.TaskStatusFailed
 			s.state.Tasks[i].ErrorCode = "interrupted"
 			s.state.Tasks[i].ErrorMessage = "task was interrupted by server restart"
+			s.state.Tasks[i].UpdatedAt = now
 			s.state.Tasks[i].CompletedAt = &now
 			changed = true
 		}
@@ -1319,6 +1320,14 @@ func (s *Store) UpdateConfig(cfg models.Config) error {
 	defer s.mu.Unlock()
 	cfg.FilenameTemplate = resolveTemplate(cfg.FolderFormat, cfg.FileFormat)
 	cfg.PlaylistTemplate = resolvePlaylistTemplate(cfg.PlaylistFolderOverride, cfg.PlaylistFileOverride, cfg.FolderFormat, cfg.FileFormat)
+	// The interval is clamped here as well as on read, so the file holds
+	// the value the worker will actually use.
+	if cfg.DownloadIntervalSeconds <= 0 {
+		cfg.DownloadIntervalSeconds = DefaultDownloadIntervalSeconds
+	}
+	if cfg.DownloadIntervalSeconds > MaxDownloadIntervalSeconds {
+		cfg.DownloadIntervalSeconds = MaxDownloadIntervalSeconds
+	}
 	s.state.Config = &cfg
 	return s.saveLocked()
 }

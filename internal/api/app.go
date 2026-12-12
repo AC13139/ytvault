@@ -491,6 +491,7 @@ type taskQueueStatus struct {
 	RunningDownloads   int    `json:"runningDownloads"`
 	NextStartAt        string `json:"nextStartAt,omitempty"`
 	NextStartInSeconds int    `json:"nextStartInSeconds,omitempty"`
+	RateLimitedUntil   string `json:"rateLimitedUntil,omitempty"`
 	IntervalSeconds    int    `json:"intervalSeconds"`
 }
 
@@ -519,9 +520,18 @@ func (a *App) handleTaskQueueStatus(w http.ResponseWriter, _ *http.Request) {
 			status.RunningDownloads++
 		}
 	}
-	if next := a.worker.NextDownloadStart(); !next.IsZero() {
-		status.NextStartAt = next.UTC().Format(time.RFC3339)
-		status.NextStartInSeconds = int(time.Until(next).Seconds())
+	// A start is only promised when a download is actually waiting for
+	// one: an empty queue has nothing to count down to.
+	if status.QueuedDownloads > 0 {
+		if next := a.worker.NextDownloadStart(); !next.IsZero() {
+			status.NextStartAt = next.UTC().Format(time.RFC3339)
+			status.NextStartInSeconds = int(time.Until(next).Seconds())
+		}
+	}
+	// A session that YouTube limited is paused: the queue says so
+	// instead of promising a start that cannot happen.
+	if until, paused := a.worker.RateLimitUntil(); paused {
+		status.RateLimitedUntil = until.UTC().Format(time.RFC3339)
 	}
 	writeJSON(w, http.StatusOK, status)
 }
@@ -712,6 +722,11 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.DefaultRetentionDays = *v
 	}
 	if v := patch.DownloadIntervalSeconds; v != nil {
+		if *v < 1 || *v > store.MaxDownloadIntervalSeconds {
+			writeError(w, http.StatusBadRequest, "invalid_interval",
+				fmt.Sprintf("downloadIntervalSeconds must be between 1 and %d", store.MaxDownloadIntervalSeconds))
+			return
+		}
 		cfg.DownloadIntervalSeconds = *v
 	}
 	if _, present := fields["series"]; present {
@@ -1185,10 +1200,13 @@ func (a *App) handleStopAllRunning(w http.ResponseWriter, _ *http.Request) {
 	tasks := a.store.ListTasks()
 	stopped := 0
 	for _, t := range tasks {
-		if t.Status == models.TaskStatusRunning {
-			if err := a.worker.CancelTask(t.ID); err == nil {
-				stopped++
-			}
+		// A task that waits for its turn keeps the queued status, so it
+		// has to be stopped by the worker, not by its status.
+		if t.Status != models.TaskStatusRunning && !a.worker.IsDispatched(t.ID) {
+			continue
+		}
+		if err := a.worker.CancelTask(t.ID); err == nil {
+			stopped++
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped})

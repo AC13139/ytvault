@@ -219,6 +219,10 @@ func (w *Worker) execute(ctx context.Context, task models.Task) {
 		execErr = fmt.Errorf("unknown task type: %s", task.Type)
 	}
 
+	// The task is done with the worker: release it before the status
+	// changes, so a retry that arrives right now can dispatch it again.
+	w.releaseTask(task.ID)
+
 	if execErr != nil {
 		code := failureCode(execErr)
 		if ctx.Err() != nil {
@@ -235,6 +239,15 @@ func (w *Worker) execute(ctx context.Context, task models.Task) {
 	if err := w.store.SucceedTask(task.ID); err != nil {
 		log.Printf("worker: succeed task %s: %v", task.ID, err)
 	}
+}
+
+// releaseTask hands a finished task back to the queue. The task keeps its
+// status until the store writes the new one, and a start is refused for
+// anything that is not queued, so the two cannot overlap.
+func (w *Worker) releaseTask(taskID string) {
+	w.mu.Lock()
+	delete(w.cancels, taskID)
+	w.mu.Unlock()
 }
 
 func (w *Worker) runIndex(task models.Task) error {
@@ -567,6 +580,13 @@ func (w *Worker) waitDownloadPause(ctx context.Context) error {
 	case <-time.After(wait):
 		return nil
 	case <-ctx.Done():
+		// The reservation is abandoned: nobody is going to start at that
+		// slot, so the queue must not count down to it.
+		w.mu.Lock()
+		if w.pendingStartAt.Equal(start) {
+			w.pendingStartAt = time.Time{}
+		}
+		w.mu.Unlock()
 		return ctx.Err()
 	}
 }
@@ -589,8 +609,8 @@ func (w *Worker) noteDownloadStarted() {
 }
 
 // NextDownloadStart reports when the next queued download is expected to
-// begin: the slot it reserved, or the end of a rate-limit cooldown,
-// whichever is later. A zero time means the next download may start now.
+// begin: the slot it reserved, or the pacing watermark, whichever is
+// earlier. A zero time means the next download may start now.
 //
 // The Tasks view counts down to this moment, so a queue that is waiting for
 // its turn says so instead of looking stuck.
@@ -603,13 +623,40 @@ func (w *Worker) NextDownloadStart() time.Time {
 	if p := w.pendingStartAt; p.After(now) && p.Before(next) {
 		next = p
 	}
-	if rl := w.rateLimitUntil; rl.After(next) {
-		next = rl
-	}
 	if !next.After(now) {
 		return time.Time{}
 	}
 	return next
+}
+
+// RateLimitUntil reports the end of a rate-limit cooldown, and whether the
+// session is cooling down at all. A limited session is not talked to, so
+// the queue says so rather than promising a start.
+func (w *Worker) RateLimitUntil() (time.Time, bool) {
+	return w.rateLimitPause()
+}
+
+// IsDispatched reports whether the worker has already picked a task up. A
+// dispatched task keeps its queued status while it waits for its slot, so
+// the view has to know the difference: it can be stopped, but not started
+// again.
+func (w *Worker) IsDispatched(taskID string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.cancels[taskID]
+	return ok
+}
+
+// DispatchedTasks returns the ids of the tasks the worker is running or
+// waiting to run.
+func (w *Worker) DispatchedTasks() map[string]bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make(map[string]bool, len(w.cancels))
+	for id := range w.cancels {
+		out[id] = true
+	}
+	return out
 }
 
 // noteRateLimit records that YouTube limited the session and lengthens the

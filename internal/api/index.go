@@ -330,6 +330,15 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	if next := a.worker.NextDownloadStart(); !next.IsZero() {
 		nextStartUnix = next.Unix()
 	}
+	// The tasks the worker already picked up. They keep the queued status
+	// while they wait for their turn, so they can be stopped but not
+	// started again.
+	dispatched := a.worker.DispatchedTasks()
+	// A session that YouTube limited is paused until the cooldown ends.
+	var pausedUntilUnix int64
+	if until, paused := a.worker.RateLimitUntil(); paused {
+		pausedUntilUnix = until.Unix()
+	}
 
 	schedBySource := map[string]models.Schedule{}
 	for _, s := range schedules {
@@ -597,9 +606,17 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 
 		// Action buttons
 		action := ""
-		if t.Status == models.TaskStatusQueued {
+		if t.Status == models.TaskStatusQueued && !dispatched[t.ID] {
 			action = fmt.Sprintf(
 				`<button class="btn-sm btn-blue" onclick="withLoading(this,()=>startTask('%s'))">Start</button>`,
+				html.EscapeString(t.ID),
+			)
+		}
+		if t.Status == models.TaskStatusQueued && dispatched[t.ID] {
+			// The worker is already on it: the task waits for its turn,
+			// and this is how the user calls it back.
+			action = fmt.Sprintf(
+				`<button class="btn-sm btn-orange" onclick="withLoading(this,()=>cancelTask('%s'))">Stop</button>`,
 				html.EscapeString(t.ID),
 			)
 		}
@@ -1309,7 +1326,7 @@ tr[data-status="queued"] td{opacity:0.6}
   <h1 class="page-title">Tasks</h1>
   <div class="activity-river" id="activity-river" aria-label="System activity"><span class="sr-only" id="activity-label">No active tasks</span></div>
   <div class="card">
-    <div class="card-header"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="card-title" id="task-card-title">Tasks (%d)</span><span id="task-queue-note" class="src-meta" data-next-start="%d" data-queued="%d" data-running="%d"></span></div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="task-status-filter" onchange="filterTaskStatus(this.value)" style="font-size:12px;padding:3px 6px;width:auto"><option value="">All</option><option value="queued">Queued</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option></select> <span class="filter-group"><span class="src-meta">Sort:</span><select id="task-sort" onchange="sortTasks(this.value)" title="Order the task list" aria-label="Sort tasks" style="font-size:12px;padding:3px 6px;width:auto"><option value="created-desc">Created (newest)</option><option value="created-asc">Created (oldest)</option><option value="updated-desc">Updated (newest)</option><option value="updated-asc">Updated (oldest)</option><option value="title-asc">Title (A-Z)</option><option value="title-desc">Title (Z-A)</option></select></span> <button class="btn-sm btn-orange" title="Cancel all running tasks" onclick="withLoading(this,stopRunningTasks)">Stop running</button><button class="btn-sm btn-blue" title="Retry all failed download tasks" onclick="withLoading(this,retryAllFailed)">Retry failed</button><button class="btn-sm btn-gray" title="Remove all succeeded and failed tasks" onclick="withLoading(this,clearCompletedTasks)">Clear completed</button></div></div>
+    <div class="card-header"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="card-title" id="task-card-title">Tasks (%d)</span><span id="task-queue-note" class="src-meta" data-next-start="%d" data-queued="%d" data-running="%d" data-paused-until="%d"></span></div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="task-status-filter" onchange="filterTaskStatus(this.value)" style="font-size:12px;padding:3px 6px;width:auto"><option value="">All</option><option value="queued">Queued</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option></select> <span class="filter-group"><span class="src-meta">Sort:</span><select id="task-sort" onchange="sortTasks(this.value)" title="Order the task list" aria-label="Sort tasks" style="font-size:12px;padding:3px 6px;width:auto"><option value="created-desc">Created (newest)</option><option value="created-asc">Created (oldest)</option><option value="updated-desc">Updated (newest)</option><option value="updated-asc">Updated (oldest)</option><option value="title-asc">Title (A-Z)</option><option value="title-desc">Title (Z-A)</option></select></span> <button class="btn-sm btn-orange" title="Cancel all running tasks" onclick="withLoading(this,stopRunningTasks)">Stop running</button><button class="btn-sm btn-blue" title="Retry all failed download tasks" onclick="withLoading(this,retryAllFailed)">Retry failed</button><button class="btn-sm btn-gray" title="Remove all succeeded and failed tasks" onclick="withLoading(this,clearCompletedTasks)">Clear completed</button></div></div>
     <div class="table-wrap"><table>
       <thead><tr><th>Type</th><th>Entity</th><th>Status</th><th>Created</th><th>Updated</th><th></th></tr></thead>
       <tbody id="tasks-tbody">%s</tbody>
@@ -2091,8 +2108,14 @@ function renderTaskQueue(){
   const queued=+(note.dataset.queued||0);
   const running=+(note.dataset.running||0);
   const target=+(note.dataset.nextStart||0);
-  if(queued>0&&running===0&&target>0){
-    const left=target-Math.floor(Date.now()/1000);
+  const paused=+(note.dataset.pausedUntil||0);
+  const now=Math.floor(Date.now()/1000);
+  if(paused>now){
+    // YouTube limited the session: nothing is downloaded until it cools
+    // down, so the queue says that instead of promising a start.
+    note.textContent=' - YouTube limited this session, the queue is paused for '+fmtCountdown(paused-now);
+  }else if(queued>0&&running===0&&target>0){
+    const left=target-now;
     note.textContent=left>0?' - next queued task will start in '+fmtCountdown(left):' - next queued task is starting now';
   }else{
     note.textContent='';
@@ -2109,6 +2132,7 @@ async function refreshTaskQueue(){
       note.dataset.queued=d.queuedDownloads||0;
       note.dataset.running=d.runningDownloads||0;
       note.dataset.nextStart=d.nextStartAt?Math.floor(new Date(d.nextStartAt).getTime()/1000):0;
+      note.dataset.pausedUntil=d.rateLimitedUntil?Math.floor(new Date(d.rateLimitedUntil).getTime()/1000):0;
     }
     renderTaskQueue();
   }catch(e){}
@@ -2565,7 +2589,7 @@ window.onbeforeunload=function(){sessionStorage.setItem('scrollY',window.scrollY
 		collectionOpts.String(),                    // collection dropdown options
 		len(sources), strings.Join(sourceRows, ""), // sources tab: title, rows
 		len(allMedia), mediaFilterOptions, strings.Join(mediaRows, ""), // media tab
-		len(tasks), nextStartUnix, queuedDownloads, runningDownloads, strings.Join(taskRows, ""), // tasks tab
+		len(tasks), nextStartUnix, queuedDownloads, runningDownloads, pausedUntilUnix, strings.Join(taskRows, ""), // tasks tab
 		len(schedules), strings.Join(schedRows, ""), // schedules tab
 		ckLoginWarning,                                // cookies tab: login warning banner
 		ckStatusBadge, ckPathDisplay, ckSize, ckMtime, // cookies tab: status, path, size, mtime
