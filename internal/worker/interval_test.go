@@ -11,6 +11,22 @@ import (
 	"ytvault/internal/store"
 )
 
+// waitForTaskStop waits until the task is finished and its final status is
+// written, so the test does not leave a goroutine writing to the temporary
+// state file.
+func waitForTaskStop(t *testing.T, w *Worker, s *store.Store, taskID string) {
+	t.Helper()
+	_ = w.CancelTask(taskID)
+	for i := 0; i < 300; i++ {
+		got, ok := s.GetTask(taskID)
+		if ok && got.Status != models.TaskStatusQueued && got.Status != models.TaskStatusRunning {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("task %s did not stop", taskID)
+}
+
 func newTestWorker(t *testing.T) (*Worker, *store.Store) {
 	t.Helper()
 	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
@@ -90,14 +106,7 @@ func TestStartTaskRefusesADoubleStartAtTheSameMoment(t *testing.T) {
 		t.Fatalf("%d starts went through, want exactly 1", started)
 	}
 
-	_ = w.CancelTask(task.ID)
-	for i := 0; i < 200; i++ {
-		if err := w.CancelTask(task.ID); err != nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("the download did not stop")
+	waitForTaskStop(t, w, s, task.ID)
 }
 
 // TestAFailedTaskCanBeRetriedRightAway: the worker hands a finished task
@@ -141,14 +150,7 @@ func TestAFailedTaskCanBeRetriedRightAway(t *testing.T) {
 		t.Fatalf("the retry was refused: %v", err)
 	}
 
-	_ = w.CancelTask(task.ID)
-	for i := 0; i < 200; i++ {
-		if err := w.CancelTask(task.ID); err != nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("the download did not stop")
+	waitForTaskStop(t, w, s, task.ID)
 }
 
 // TestNextDownloadStartReportsTheReservedSlot: the queue has to be able to
@@ -244,12 +246,5 @@ func TestStartTaskRefusesADispatchedTask(t *testing.T) {
 
 	// Stop the download, and wait for it to be gone, so the test does not
 	// leave a goroutine writing to the temporary state file.
-	_ = w.CancelTask(task.ID)
-	for i := 0; i < 200; i++ {
-		if err := w.CancelTask(task.ID); err != nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("the download did not stop")
+	waitForTaskStop(t, w, s, task.ID)
 }

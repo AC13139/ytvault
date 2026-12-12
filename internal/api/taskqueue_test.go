@@ -14,6 +14,30 @@ import (
 	"ytvault/internal/models"
 )
 
+// waitForTasksStop waits until the tasks are finished and their final status
+// is written, so the test does not leave a goroutine writing to the
+// temporary state file.
+func waitForTasksStop(t *testing.T, app *App, tasks []models.Task) {
+	t.Helper()
+	for _, task := range tasks {
+		_ = app.worker.CancelTask(task.ID)
+	}
+	for i := 0; i < 300; i++ {
+		done := true
+		for _, task := range tasks {
+			got, ok := app.store.GetTask(task.ID)
+			if !ok || got.Status == models.TaskStatusQueued || got.Status == models.TaskStatusRunning {
+				done = false
+			}
+		}
+		if done {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the downloads did not stop")
+}
+
 // TestIndexExposesTheTaskQueueControls: the Tasks view needs the sort
 // control, the updated column and the queue countdown.
 func TestIndexExposesTheTaskQueueControls(t *testing.T) {
@@ -143,23 +167,7 @@ func TestTaskQueueCountdownShowsWhileTheQueueWaits(t *testing.T) {
 	}
 	// Stop the downloads, and wait for them to be gone, so the test does not
 	// leave a goroutine behind.
-	defer func() {
-		for _, task := range tasks {
-			_ = app.worker.CancelTask(task.ID)
-		}
-		for i := 0; i < 200; i++ {
-			gone := true
-			for _, task := range tasks {
-				if err := app.worker.CancelTask(task.ID); err == nil {
-					gone = false
-				}
-			}
-			if gone {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
+	defer waitForTasksStop(t, app, tasks)
 
 	// The queue waits out the interval, so the download is queued and the
 	// countdown knows when it starts.
@@ -250,25 +258,7 @@ func TestADispatchedTaskCanBeStoppedFromTheView(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	defer func() {
-		for _, task := range tasks {
-			_ = app.worker.CancelTask(task.ID)
-		}
-		// Wait for the downloads to be gone, so the test does not leave a
-		// goroutine writing to the temporary state file.
-		for i := 0; i < 200; i++ {
-			gone := true
-			for _, task := range tasks {
-				if err := app.worker.CancelTask(task.ID); err == nil {
-					gone = false
-				}
-			}
-			if gone {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
+	defer waitForTasksStop(t, app, tasks)
 
 	// Wait until the worker has picked both tasks up.
 	deadline := time.Now().Add(3 * time.Second)
