@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -614,17 +615,24 @@ func indexWithDateFilter(url, dateAfter string) (string, string, []VideoInfo, er
 	return channelTitle, posterURL, videos, nil
 }
 
+// defaultVideoFormat is the -f value used when the settings leave the
+// format empty.
+const defaultVideoFormat = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+
 // Download downloads a single video to outputDir using yt-dlp.
 // filenameTemplate and videoFormat can be empty to use defaults.
 // Returns the path of the downloaded file.
 //
-// The arguments are built once and a second attempt only swaps the player
-// client: the two attempts must leave the same file name behind, or a retry
-// would produce a second file for the same video.
+// The output template is the same for every attempt, so the naming rules do
+// not change under a retry. Only the player client and the format may
+// differ, and a format that differs can bring a different container with it
+// (%(ext)s follows the format).
 //
 // Which second attempt is made depends on what the first one said. A
 // session that was rate-limited is not retried at once — the queue waits
-// (Issue #28) — and neither is a video that is simply gone.
+// (Issue #28) — and neither is a video that is simply gone. A video that
+// does not offer the requested format is retried with a format it does
+// offer.
 func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoFormat string) (string, error) {
 	// The URL is a positional argument to yt-dlp. A value starting with
 	// "-" would be parsed as an option instead of a URL.
@@ -635,11 +643,67 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 		filenameTemplate = "%(uploader,channel,id)s/%(title)s [%(id)s].%(ext)s"
 	}
 	if videoFormat == "" {
-		videoFormat = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+		videoFormat = defaultVideoFormat
 	}
 	template := filepath.Join(outputDir, filenameTemplate)
 
-	commonArgs := []string{
+	out, stderr, err := runYTDLP(ctx, downloadArgsFor(videoURL, template, "", videoFormat))
+	if err == nil {
+		return printedPath(out)
+	}
+
+	kind := Classify(stderr)
+	client := fallbackClient(kind)
+	if client != "" {
+		log.Printf("ytdlp: %s, retrying with player client %s", kind, client)
+		out, stderr, err = runYTDLP(ctx, downloadArgsFor(videoURL, template, client, videoFormat))
+		if err == nil {
+			return printedPath(out)
+		}
+		kind = Classify(stderr)
+	}
+
+	// The video does not offer the format the request asked for. What it
+	// does offer is worth a second attempt: the formats of a video are not
+	// the same for every player client, and a selector that is right for
+	// most videos is wrong for some.
+	if kind == KindFormatUnavailable {
+		path, ferr := retryWithAvailableFormat(ctx, videoURL, template, client, videoFormat)
+		if ferr == nil {
+			return path, nil
+		}
+		log.Printf("ytdlp: the retry with an available format failed: %v", ferr)
+		// The reason the retry gives is the one the user can act on; the
+		// first reason stays in front, it is the root cause.
+		retryKind := KindFormatUnavailable
+		retryStderr := ferr.Error()
+		var yerr *Error
+		if errors.As(ferr, &yerr) {
+			if yerr.Kind != KindUnknown {
+				retryKind = yerr.Kind
+			}
+			retryStderr = yerr.Stderr
+		}
+		msg := stderr
+		if retryStderr != "" && retryStderr != stderr {
+			msg = stderr + " | retry: " + retryStderr
+		}
+		return "", NewError(retryKind, msg, err)
+	}
+
+	return "", NewError(kind, stderr, err)
+}
+
+// downloadArgsFor builds the arguments of a download run. The template and
+// the URL are the same for every attempt, so a retry cannot produce a
+// second file for the same video: the format is refused before anything is
+// downloaded.
+func downloadArgsFor(videoURL, template, client, videoFormat string) []string {
+	args := downloadArgs()
+	if client != "" {
+		args = append(args, "--extractor-args", "youtube:player_client="+client)
+	}
+	return append(args,
 		"-f", videoFormat,
 		"--merge-output-format", "mp4",
 		"--no-warnings",
@@ -648,31 +712,26 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 		"--retries", "3",
 		"-o", template,
 		videoURL,
-	}
+	)
+}
 
-	// The arguments are the same for both attempts; only the player client
-	// differs. Building them once keeps the file name rules identical.
-	argsFor := func(client string) []string {
-		args := downloadArgs()
-		if client != "" {
-			args = append(args, "--extractor-args", "youtube:player_client="+client)
-		}
-		return append(args, commonArgs...)
+// retryWithAvailableFormat downloads a video again with a format the video
+// actually offers. It returns the path of the downloaded file.
+//
+// The formats are listed with the same session and the same player client
+// as the download that was refused, so the list is the list the download
+// was refused from.
+func retryWithAvailableFormat(ctx context.Context, videoURL, template, client, usedFormat string) (string, error) {
+	formats, err := listFormats(ctx, videoURL, client)
+	if err != nil {
+		return "", err
 	}
-
-	out, stderr, err := runYTDLP(ctx, argsFor(""))
-	if err == nil {
-		return printedPath(out)
+	selector := formatSelector(formats)
+	if selector == "" {
+		return "", fmt.Errorf("the video offers no usable format")
 	}
-
-	kind := Classify(stderr)
-	client := fallbackClient(kind)
-	if client == "" {
-		return "", NewError(kind, stderr, err)
-	}
-
-	log.Printf("ytdlp: %s, retrying with player client %s", kind, client)
-	out, stderr, err = runYTDLP(ctx, argsFor(client))
+	log.Printf("ytdlp: format %q is not available for %s, retrying with %q", usedFormat, videoURL, selector)
+	out, stderr, err := runYTDLP(ctx, downloadArgsFor(videoURL, template, client, selector))
 	if err != nil {
 		return "", NewError(Classify(stderr), stderr, err)
 	}
