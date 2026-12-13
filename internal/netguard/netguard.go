@@ -88,6 +88,60 @@ var reservedCIDRs = func() []*net.IPNet {
 	return out
 }()
 
+// The IPv6 ranges that carry an IPv4 address inside them. A NAT64, 6to4 or
+// Teredo address is a tunnel: the host reaches the IPv4 address it embeds,
+// so that address, not the IPv6 one, decides where the request ends up.
+var (
+	// nat64Prefix is the well-known prefix of RFC 6052. It embeds the IPv4
+	// address in the last four bytes.
+	nat64Prefix = mustCIDR("64:ff9b::/96")
+	// nat64LocalPrefix is the local-use prefix of RFC 8215. It embeds the
+	// IPv4 address in bytes six to nine.
+	nat64LocalPrefix = mustCIDR("64:ff9b:1::/48")
+	// sixToFourPrefix is the 6to4 range of RFC 3056. It embeds the IPv4
+	// address in bytes two to five.
+	sixToFourPrefix = mustCIDR("2002::/16")
+	// teredoPrefix is the Teredo range of RFC 4380. It keeps the IPv4
+	// address in the last four bytes, inverted.
+	teredoPrefix = mustCIDR("2001::/32")
+)
+
+// mustCIDR parses a CIDR and panics on a malformed one. The prefixes are
+// constants, so a failure here is a mistake in this file.
+func mustCIDR(s string) *net.IPNet {
+	_, n, err := net.ParseCIDR(s)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
+// embeddedIPv4 returns the IPv4 address that ip carries inside it, or nil if
+// ip is not a tunnel address.
+func embeddedIPv4(ip net.IP) net.IP {
+	v6 := ip.To16()
+	if v6 == nil {
+		return nil
+	}
+	switch {
+	case nat64Prefix.Contains(v6):
+		return net.IP(append([]byte(nil), v6[12:16]...))
+	case nat64LocalPrefix.Contains(v6):
+		return net.IP(append([]byte(nil), v6[6:10]...))
+	case sixToFourPrefix.Contains(v6):
+		return net.IP(append([]byte(nil), v6[2:6]...))
+	case teredoPrefix.Contains(v6):
+		// Teredo keeps the IPv4 address in the last four bytes with every
+		// bit inverted.
+		v4 := make(net.IP, 4)
+		for i := range v4 {
+			v4[i] = v6[12+i] ^ 0xff
+		}
+		return v4
+	}
+	return nil
+}
+
 // IsPublicIP reports whether ip is an address the server may connect to.
 func IsPublicIP(ip net.IP) bool {
 	if ip == nil {
@@ -100,6 +154,11 @@ func IsPublicIP(ip net.IP) bool {
 		ip.IsLinkLocalMulticast() ||
 		ip.IsMulticast() ||
 		ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	// A tunnel address reaches the IPv4 address it embeds, so an embedded
+	// address inside the network is as good as a direct one.
+	if v4 := embeddedIPv4(ip); v4 != nil && !IsPublicIP(v4) {
 		return false
 	}
 	for _, n := range reservedCIDRs {

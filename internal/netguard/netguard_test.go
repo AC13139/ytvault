@@ -32,6 +32,14 @@ func TestIsPublicIP(t *testing.T) {
 		{"fe80::1", false}, // link local
 		{"::ffff:127.0.0.1", false},
 		{"::ffff:10.0.0.1", false},
+		// Tunnel addresses reach the IPv4 address they embed.
+		{"64:ff9b::a9fe:a9fe", false},          // NAT64 to 169.254.169.254
+		{"64:ff9b::7f00:1", false},             // NAT64 to 127.0.0.1
+		{"64:ff9b::808:808", true},             // NAT64 to 8.8.8.8
+		{"2002:a9fe:a9fe::1", false},           // 6to4 to 169.254.169.254
+		{"2002:0808:0808::1", true},            // 6to4 to 8.8.8.8
+		{"2001:0:ce49:7601::5601:5601", false}, // Teredo to 169.254.169.254
+		{"2001:0:ce49:7601::f7f7:f7f7", true},  // Teredo to 8.8.8.8
 	}
 	for _, tt := range tests {
 		ip := net.ParseIP(tt.ip)
