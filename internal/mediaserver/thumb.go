@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"time"
 
 	"ytvault/internal/netguard"
 )
@@ -31,10 +30,6 @@ func FetchVideoThumbnail(ctx context.Context, videoID, dest string) error {
 	var lastErr error
 	for _, tpl := range thumbnailURLs {
 		url := fmt.Sprintf(tpl, videoID)
-		if err := netguard.ValidateURL(url); err != nil {
-			lastErr = err
-			continue
-		}
 		if err := fetchImage(ctx, url, dest); err != nil {
 			lastErr = err
 			continue
@@ -45,12 +40,9 @@ func FetchVideoThumbnail(ctx context.Context, videoID, dest string) error {
 }
 
 func fetchImage(ctx context.Context, url, dest string) error {
-	client := netguard.Client(15*time.Second, 3)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
+	// The guard validates the URL and fetches it, so the two cannot drift
+	// apart.
+	resp, err := netguard.Fetch(ctx, url)
 	if err != nil {
 		return err
 	}
