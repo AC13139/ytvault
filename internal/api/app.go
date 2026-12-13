@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -962,14 +963,6 @@ func (a *App) handleSetPoster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid", "url must be https")
 		return
 	}
-	// SSRF protection: the URL must resolve only to public addresses. The
-	// client re-checks every resolved address at connect time and
-	// re-validates each redirect hop, so neither a DNS answer that changes
-	// mid-request nor a redirect to an internal host gets through.
-	if err := netguard.ValidateURL(req.URL); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid", "URL is not fetchable: "+err.Error())
-		return
-	}
 	posterDir := filepath.Join(a.downloadDir, ".posters")
 	if err := os.MkdirAll(posterDir, 0o755); err != nil {
 		writeError(w, http.StatusInternalServerError, "write_failed", err.Error())
@@ -978,9 +971,19 @@ func (a *App) handleSetPoster(w http.ResponseWriter, r *http.Request) {
 	posterPath := filepath.Join(posterDir, src.ID+".jpg")
 	tmp := posterPath + ".tmp"
 
-	client := netguard.Client(10*time.Second, 3)
-	resp, err := client.Get(req.URL)
+	// SSRF protection: the fetch goes through the netguard, which resolves
+	// the host and refuses anything that is not a public address, re-checks
+	// every resolved address at connect time and re-validates each redirect
+	// hop, so neither a DNS answer that changes mid-request nor a redirect
+	// to an internal host gets through.
+	resp, err := netguard.Fetch(r.Context(), req.URL)
 	if err != nil {
+		// A URL the server refuses to fetch is the caller's mistake; a
+		// host that cannot be reached is not.
+		if errors.Is(err, netguard.ErrInvalidURL) || errors.Is(err, netguard.ErrBlocked) {
+			writeError(w, http.StatusBadRequest, "invalid", err.Error())
+			return
+		}
 		writeError(w, http.StatusBadGateway, "fetch_failed", err.Error())
 		return
 	}
