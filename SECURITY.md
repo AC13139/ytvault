@@ -166,6 +166,7 @@ The repository uses GitHub's free-tier security services:
 | OpenSSF Scorecard | Tracks supply-chain security posture over time |
 | Pinned action SHAs | Prevents mutable-tag hijacking of third-party actions |
 | Outbound request guard | Resolved-IP validation on user-supplied URLs — no cloud metadata, no private network |
+| Log entries | Untrusted values are quoted before they are logged — a client cannot forge a log entry |
 | Branch protection on `main` | Enabled as a repository ruleset — requires PRs and passing status checks |
 
 Security-relevant changes should also be reviewed with the `code-reviewer` and
