@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -48,4 +51,44 @@ func TestContentSecurityPolicyLocksDownOrigins(t *testing.T) {
 			t.Errorf("CSP contains %q; got %q", forbidden, contentSecurityPolicy)
 		}
 	}
+}
+
+func TestRequestLogCannotBeForged(t *testing.T) {
+	buf := &syncBuffer{}
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(log.Writer()) })
+
+	app := newTestApp(t)
+	// The HTTP server percent-decodes the request target, so this path
+	// carries a real newline into the log.
+	req := httptest.NewRequest(http.MethodGet, "/healthz%0A[ERROR]forged", nil)
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+
+	out := buf.String()
+	if strings.Contains(out, "\n[ERROR]") {
+		t.Errorf("log entry was forged: %q", out)
+	}
+	if !strings.Contains(out, "healthz") {
+		t.Errorf("log entry does not carry the path: %q", out)
+	}
+}
+
+// syncBuffer is a bytes.Buffer that is safe to write from several
+// goroutines, which the log package does.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

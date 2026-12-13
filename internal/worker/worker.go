@@ -256,7 +256,7 @@ func (w *Worker) runIndex(task models.Task) error {
 		return fmt.Errorf("source %s not found", task.EntityID)
 	}
 
-	log.Printf("worker: indexing source %s (%s) kind=%s dateAfter=%q", src.ID, src.URL, src.Kind, task.DateAfter)
+	log.Printf("worker: indexing source %s (%q) kind=%s dateAfter=%q", src.ID, src.URL, src.Kind, task.DateAfter)
 	title, posterURL, videos, err := ytdlp.Index(src.URL, task.DateAfter)
 	if err != nil {
 		return fmt.Errorf("index %s: %w", src.URL, err)
@@ -264,7 +264,7 @@ func (w *Worker) runIndex(task models.Task) error {
 	log.Printf("worker: index result for %s: title=%q videos=%d", src.ID, title, len(videos))
 	for i, v := range videos {
 		if i < 5 {
-			log.Printf("worker:   [%d] id=%s title=%q url=%s", i, v.ID, v.Title, v.URL)
+			log.Printf("worker:   [%d] id=%q title=%q url=%q", i, v.ID, v.Title, v.URL)
 		}
 	}
 
@@ -388,7 +388,7 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	ytdlp.RefreshPOTokenProvider()
 	w.noteDownloadStarted()
 
-	log.Printf("worker: downloading %s — %s", item.VideoID, item.Title)
+	log.Printf("worker: downloading %q — %q", item.VideoID, item.Title)
 	if err := w.store.UpdateMediaItemStatus(item.ID, models.MediaItemStatusDownloading, "", "", 0); err != nil {
 		return err
 	}

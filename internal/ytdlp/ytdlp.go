@@ -731,7 +731,7 @@ func retryWithAvailableFormat(ctx context.Context, videoURL, template, client, u
 	if selector == "" {
 		return "", fmt.Errorf("the video offers no usable format")
 	}
-	log.Printf("ytdlp: format %q is not available for %s, retrying with %q", usedFormat, videoURL, selector)
+	log.Printf("ytdlp: format %q is not available for %q, retrying with %q", usedFormat, videoURL, selector)
 	out, stderr, err := runYTDLP(ctx, downloadArgsFor(videoURL, template, client, selector))
 	if err != nil {
 		return "", NewError(Classify(stderr), stderr, err)
