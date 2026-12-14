@@ -20,7 +20,9 @@ permissions:
 
 jobs:
   analyze:
-    name: Analyze (${{ matrix.language }})
+    # A static name: the required status check of main is "Analyze (go)",
+    # and a skipped job does not expand a matrix expression in its name.
+    name: Analyze (go)
     # Code scanning is not available for a private repository on the free
     # plan (the SARIF upload is refused with 403).
     if: ${{ !github.event.repository.private }}
@@ -31,11 +33,6 @@ jobs:
       actions: read
       contents: read
       security-events: write
-
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [go]
 
     steps:
       - name: Checkout
@@ -54,7 +51,7 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v3
         with:
-          languages: ${{ matrix.language }}
+          languages: go
           # security-extended adds framework-specific queries on top of the default set.
           queries: security-extended
           # Build explicitly. CodeQL's autobuilder runs bare `make`, and the
@@ -68,4 +65,4 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v3
         with:
-          category: "/language:${{ matrix.language }}"
+          category: "/language:go"
