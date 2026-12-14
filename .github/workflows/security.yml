@@ -68,7 +68,9 @@ jobs:
     name: Dependency Review
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: github.event_name == 'pull_request'
+    # The dependency graph diff API answers 403 on a private repository
+    # without GitHub Advanced Security.
+    if: github.event_name == 'pull_request' && !github.event.repository.private
     permissions:
       contents: read
       # Required for comment-summary-in-pr; without it the action swallows

@@ -250,7 +250,7 @@ func TestReorganizeDisabledFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Exercise the full execute() path so failure marking matches production.
-	w.execute(context.Background(), task)
+	w.execute(context.Background(), task, 0)
 	got, _ := s.GetTask(task.ID)
 	if got.Status != models.TaskStatusFailed {
 		t.Errorf("task status = %s", got.Status)

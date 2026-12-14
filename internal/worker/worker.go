@@ -25,10 +25,13 @@ type Worker struct {
 	store       *store.Store
 	downloadDir string
 
-	mu       sync.Mutex
-	cancels  map[string]context.CancelFunc // taskID → cancel
-	dlSem    chan struct{}                 // download concurrency limiter
-	srcLocks map[string]*sync.Mutex        // sourceID → per-source serialization
+	mu      sync.Mutex
+	cancels map[string]*dispatch // taskID → the attempt that runs it
+	// nextToken numbers the attempts, so that the bookkeeping of one
+	// attempt cannot delete the entry of the next one (Issue #64).
+	nextToken uint64
+	dlSem     chan struct{}          // download concurrency limiter
+	srcLocks  map[string]*sync.Mutex // sourceID → per-source serialization
 	// seriesMu serializes the freezing of the series directory names, so
 	// two sources organized at the same moment cannot be given the same
 	// one.
@@ -50,6 +53,14 @@ type Worker struct {
 	rateLimitStrikes int
 }
 
+// dispatch is one attempt at a task: the cancel of its context and the
+// number that tells it apart from the attempts that came before and after
+// it.
+type dispatch struct {
+	cancel context.CancelFunc
+	token  uint64
+}
+
 // New creates a Worker. downloadDir is where video files are saved.
 func New(s *store.Store, downloadDir string) *Worker {
 	// srcLocks must exist before the first lockSource call: writing into a
@@ -58,7 +69,7 @@ func New(s *store.Store, downloadDir string) *Worker {
 	return &Worker{
 		store:       s,
 		downloadDir: downloadDir,
-		cancels:     make(map[string]context.CancelFunc),
+		cancels:     make(map[string]*dispatch),
 		srcLocks:    make(map[string]*sync.Mutex),
 	}
 }
@@ -108,12 +119,12 @@ func (w *Worker) lockSourceCtx(ctx context.Context, sourceID string) (func(), er
 // CancelTask stops a running task.
 func (w *Worker) CancelTask(taskID string) error {
 	w.mu.Lock()
-	cancel, ok := w.cancels[taskID]
+	d, ok := w.cancels[taskID]
 	w.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("task %s is not running or already finished", taskID)
 	}
-	cancel()
+	d.cancel()
 	return nil
 }
 
@@ -140,21 +151,60 @@ func (w *Worker) StartTask(taskID string) (models.Task, error) {
 		cancel()
 		return models.Task{}, fmt.Errorf("task %s is already running or queued", taskID)
 	}
-	w.cancels[taskID] = cancel
+	token := w.nextAttempt()
+	w.cancels[taskID] = &dispatch{cancel: cancel, token: token}
 	w.mu.Unlock()
+	w.run(ctx, cancel, token, task)
+	return task, nil
+}
+
+// nextAttempt numbers an attempt at a task. The lock must be held.
+func (w *Worker) nextAttempt() uint64 {
+	w.nextToken++
+	return w.nextToken
+}
+
+// run executes the task in a goroutine and cleans up its bookkeeping.
+//
+// Only the entry of this attempt is removed: a task that was queued again
+// while this attempt was ending has an entry of its own by now (Issue #64).
+func (w *Worker) run(ctx context.Context, cancel context.CancelFunc, token uint64, task models.Task) {
 	go func() {
 		defer func() {
 			cancel()
 			w.mu.Lock()
-			delete(w.cancels, taskID)
+			if cur, ok := w.cancels[task.ID]; ok && cur.token == token {
+				delete(w.cancels, task.ID)
+			}
 			w.mu.Unlock()
 		}()
-		w.execute(ctx, task)
+		w.execute(ctx, task, token)
 	}()
-	return task, nil
 }
 
-func (w *Worker) execute(ctx context.Context, task models.Task) {
+// queueResume puts a failed attempt back into the queue and hands the task
+// to the next attempt.
+//
+// The queueing and the booking happen under one lock: the task is never
+// queued without anybody running it, which would leave it waiting for
+// nobody (Issue #64).
+func (w *Worker) queueResume(task models.Task, attempts int) (models.Task, error) {
+	w.mu.Lock()
+	requeued, err := w.store.RequeueForResume(task.ID, attempts)
+	if err != nil {
+		w.mu.Unlock()
+		return models.Task{}, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	token := w.nextAttempt()
+	// The attempt that is ending hands the task over to the next one.
+	w.cancels[task.ID] = &dispatch{cancel: cancel, token: token}
+	w.mu.Unlock()
+	w.run(ctx, cancel, token, requeued)
+	return requeued, nil
+}
+
+func (w *Worker) execute(ctx context.Context, task models.Task, token uint64) {
 	var execErr error
 	switch task.Type {
 	case "index":
@@ -221,13 +271,56 @@ func (w *Worker) execute(ctx context.Context, task models.Task) {
 
 	// The task is done with the worker: release it before the status
 	// changes, so a retry that arrives right now can dispatch it again.
-	w.releaseTask(task.ID)
+	w.releaseTask(task.ID, token)
 
 	if execErr != nil {
 		code := failureCode(execErr)
 		if ctx.Err() != nil {
+			// The user gave up on this task: what was downloaded so far
+			// is dropped, so a later retry starts from the top
+			// (Issue #64).
+			w.DiscardTaskData(task)
+			// There is nothing left to continue from: the bytes are gone.
+			if err := w.store.SetTaskPartialBytes(task.ID, 0); err != nil {
+				log.Printf("worker: could not clear the partial download of task %s: %v", task.ID, err)
+			}
 			code = "cancelled"
 			execErr = fmt.Errorf("task cancelled by user")
+			log.Printf("worker: task %s (%s) cancelled", task.ID, task.Type)
+			if err := w.store.FailTask(task.ID, code, execErr.Error()); err != nil {
+				log.Printf("worker: fail task %s: %v", task.ID, err)
+			}
+			return
+		}
+		// The bytes an interrupted transfer left behind are recorded on
+		// the task: they are what a resume continues from, and the view
+		// says so without walking the media directory (Issue #64).
+		bytes := w.partialBytes(task)
+		if err := w.store.SetTaskPartialBytes(task.ID, bytes); err != nil {
+			log.Printf("worker: could not record the partial download of task %s: %v", task.ID, err)
+		}
+		// A download that was cut off mid-transfer keeps what it
+		// fetched. The task goes back into the queue and continues from
+		// there, waiting for its turn like any other download
+		// (Issue #64).
+		//
+		// Only the failures that a second attempt can get past are
+		// continued on their own: a video that is gone, a session that
+		// is blocked or a login that is missing would fail the same way
+		// again, and talking to YouTube again is the thing that makes it
+		// worse. The partial files are kept in every case, so a person
+		// can still continue the download by hand.
+		if w.canAutoResume(task, code, bytes) {
+			log.Printf("worker: task %s was cut off after %d bytes; it is queued again to continue from there",
+				task.ID, bytes)
+			if _, err := w.queueResume(task, task.ResumeAttempts+1); err != nil {
+				log.Printf("worker: could not queue task %s for a resume: %v", task.ID, err)
+				if err := w.store.FailTask(task.ID, code, execErr.Error()); err != nil {
+					log.Printf("worker: fail task %s: %v", task.ID, err)
+				}
+				return
+			}
+			return
 		}
 		log.Printf("worker: task %s (%s) failed: %v", task.ID, task.Type, execErr)
 		if err := w.store.FailTask(task.ID, code, execErr.Error()); err != nil {
@@ -244,9 +337,14 @@ func (w *Worker) execute(ctx context.Context, task models.Task) {
 // releaseTask hands a finished task back to the queue. The task keeps its
 // status until the store writes the new one, and a start is refused for
 // anything that is not queued, so the two cannot overlap.
-func (w *Worker) releaseTask(taskID string) {
+//
+// Only the entry of this attempt is removed: the attempt that took over
+// after this one has an entry of its own (Issue #64).
+func (w *Worker) releaseTask(taskID string, token uint64) {
 	w.mu.Lock()
-	delete(w.cancels, taskID)
+	if cur, ok := w.cancels[taskID]; ok && cur.token == token {
+		delete(w.cancels, taskID)
+	}
 	w.mu.Unlock()
 }
 
@@ -418,6 +516,13 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	}
 	if item.PlaylistIndex > 0 {
 		tmpl = strings.Replace(tmpl, "%(playlist_index)03d", fmt.Sprintf("%03d", item.PlaylistIndex), 1)
+	}
+	// A download that writes straight into the media directory leaves its
+	// partial files there. A task that resumes keeps them, so yt-dlp
+	// continues where it stopped; every other attempt starts from the top
+	// (Issue #64).
+	if !task.Resume {
+		w.removeVideoPartials(item.VideoID)
 	}
 	filePath, err := ytdlp.Download(ctx, item.URL, w.downloadDir, tmpl, cfg.VideoFormat)
 	if err != nil {
