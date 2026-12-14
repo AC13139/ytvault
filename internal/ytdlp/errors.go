@@ -3,6 +3,7 @@ package ytdlp
 import (
 	"errors"
 	"strings"
+	"unicode/utf8"
 )
 
 // Kind classifies a yt-dlp failure.
@@ -61,7 +62,25 @@ func (e *Error) Unwrap() error { return e.Err }
 
 // maxStderrInMessage bounds how much of yt-dlp's output goes into the
 // message a user sees. The full text stays in the log.
-const maxStderrInMessage = 300
+const maxStderrInMessage = 800
+
+// withoutWarnings drops the lines yt-dlp marked as a warning.
+//
+// A warning says what to look at, not why the run failed. One of them
+// ("the provided YouTube account cookies are no longer valid") would
+// otherwise be read as the reason of a failure that has nothing to do with
+// the cookies (Issue #64).
+func withoutWarnings(stderr string) string {
+	lines := strings.Split(stderr, "\n")
+	kept := lines[:0]
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "WARNING:") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
 
 // Classify maps the output of a failed yt-dlp run to a Kind.
 //
@@ -71,7 +90,7 @@ const maxStderrInMessage = 300
 // same goes for "Sign in to confirm you're not a bot", which also contains
 // "Sign in".
 func Classify(stderr string) Kind {
-	s := strings.ToLower(stderr)
+	s := strings.ToLower(withoutWarnings(stderr))
 	switch {
 	case contains(s, "rate-limited by youtube", "http error 429"):
 		return KindRateLimit
@@ -153,14 +172,23 @@ func NewError(kind Kind, stderr string, err error) *Error {
 	}
 }
 
-// truncateStderr keeps the first lines of yt-dlp's output, short enough for a
+// truncateStderr keeps the end of yt-dlp's output, short enough for a
 // message a user reads.
+//
+// The end is what matters: the reason a download failed is in its last
+// lines, and the beginning is the progress of the transfer that came before
+// it (Issue #64).
 func truncateStderr(stderr string) string {
 	stderr = strings.TrimSpace(stderr)
-	if len(stderr) > maxStderrInMessage {
-		return stderr[:maxStderrInMessage] + "…"
+	if len(stderr) <= maxStderrInMessage {
+		return stderr
 	}
-	return stderr
+	cut := len(stderr) - maxStderrInMessage
+	// The cut must not split a character in half.
+	for cut < len(stderr) && !utf8.RuneStart(stderr[cut]) {
+		cut++
+	}
+	return "…" + stderr[cut:]
 }
 
 // fallbackClient returns the player client to try when the first attempt

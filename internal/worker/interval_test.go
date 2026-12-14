@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -246,5 +247,63 @@ func TestStartTaskRefusesADispatchedTask(t *testing.T) {
 
 	// Stop the download, and wait for it to be gone, so the test does not
 	// leave a goroutine writing to the temporary state file.
+	waitForTaskStop(t, w, s, task.ID)
+}
+
+// TestATaskThatWasCutOffIsQueuedAgainToContinue: a download that failed
+// with bytes on disk is queued again and continues from them, instead of
+// failing for good (Issue #64).
+func TestATaskThatWasCutOffIsQueuedAgainToContinue(t *testing.T) {
+	w, s := newTestWorker(t)
+	if err := s.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 1}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A URL yt-dlp refuses without touching the network.
+	item, _, err := s.AddVideoToCollection(src.ID, "vid1", "One", "not-a-url", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateDownloadTask(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The bytes an interrupted transfer left behind.
+	dir := filepath.Join(w.downloadDir, "Chan")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "One [vid1].mp4.part"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FailTask(task.ID, "network", "cut off"); err != nil {
+		t.Fatal(err)
+	}
+	requeued, err := s.ResumeTask(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.StartTask(requeued.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The task is queued again to continue from the partial file.
+	continued := false
+	for i := 0; i < 300; i++ {
+		got, ok := s.GetTask(task.ID)
+		if ok && got.Status == models.TaskStatusQueued && got.ResumeAttempts >= 1 {
+			continued = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !continued {
+		got, _ := s.GetTask(task.ID)
+		t.Fatalf("the task was not queued again to continue: %+v", got)
+	}
+
 	waitForTaskStop(t, w, s, task.ID)
 }

@@ -337,3 +337,115 @@ func TestUpdateConfigAcceptsTheDownloadInterval(t *testing.T) {
 		t.Fatalf("download interval = %d, want 30", resp.Config.DownloadIntervalSeconds)
 	}
 }
+
+// TestResumeTaskQueuesTheDownloadToContinue: a download that was cut off is
+// queued again to continue from the bytes it fetched, and a task without
+// partial files cannot be resumed (Issue #64).
+func TestResumeTaskQueuesTheDownloadToContinue(t *testing.T) {
+	fakeYTDLP(t)
+
+	app := newTestApp(t)
+	if err := app.store.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 300}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := app.store.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := app.store.AddVideoToCollection(src.ID, "vid1", "One", "https://www.youtube.com/watch?v=vid1", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := app.store.CreateDownloadTask(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.FailTask(task.ID, "network", "cut off"); err != nil {
+		t.Fatal(err)
+	}
+
+	// There is nothing to continue from yet.
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/"+task.ID+"/resume", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body=%s, want 400", w.Code, w.Body.String())
+	}
+
+	// The bytes an interrupted transfer left behind are recorded on the
+	// task by the worker.
+	if err := app.store.SetTaskPartialBytes(task.ID, 100); err != nil {
+		t.Fatal(err)
+	}
+
+	w = httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/"+task.ID+"/resume", nil))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d body=%s, want 202", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Task models.Task `json:"task"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	// The task is queued, not run on the spot: it waits for its turn and
+	// for the download interval like every other download.
+	if resp.Task.Status != models.TaskStatusQueued {
+		t.Fatalf("the task is %s, want queued", resp.Task.Status)
+	}
+	if !resp.Task.Resume {
+		t.Fatal("the task was queued without the resume mark")
+	}
+
+	waitForTasksStop(t, app, []models.Task{task})
+}
+
+// TestTheTaskRowOffersAResumeForACutOffDownload: the row of a download that
+// was cut off offers to continue it, and a task without partial files does
+// not (Issue #64).
+func TestTheTaskRowOffersAResumeForACutOffDownload(t *testing.T) {
+	app := newTestApp(t)
+	src, err := app.store.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := app.store.AddVideoToCollection(src.ID, "vid1", "One", "https://www.youtube.com/watch?v=vid1", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := app.store.CreateDownloadTask(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.FailTask(task.ID, "network", "cut off"); err != nil {
+		t.Fatal(err)
+	}
+
+	page := func() string {
+		w := httptest.NewRecorder()
+		app.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("index status = %d", w.Code)
+		}
+		return w.Body.String()
+	}
+	if strings.Contains(page(), "resumeTask('"+task.ID+"')") {
+		t.Fatal("a task without partial files offers a resume")
+	}
+
+	dir := filepath.Join(app.downloadDir, "Chan")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "One [vid1].mp4.part"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The worker records the bytes on the task; that is what the view
+	// reads.
+	if err := app.store.SetTaskPartialBytes(task.ID, 100); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(page(), "resumeTask('"+task.ID+"')") {
+		t.Fatal("a task with partial files does not offer a resume")
+	}
+}
