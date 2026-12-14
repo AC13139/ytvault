@@ -1,6 +1,9 @@
 name: CodeQL
 
-# Static analysis with CodeQL. Free for public repositories.
+# Static analysis with CodeQL. Free for public repositories; on a private
+# repository GitHub requires GitHub Code Security (Advanced Security), so
+# the analyze job is skipped there instead of failing the upload with
+# "Code scanning is not enabled for this repository".
 # https://docs.github.com/en/code-security/code-scanning/automatically-scanning-your-code-for-vulnerabilities-and-errors/configuring-code-scanning-for-your-repository
 
 on:
@@ -18,6 +21,9 @@ permissions:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
+    # Code scanning is not available for a private repository on the free
+    # plan (the SARIF upload is refused with 403).
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 

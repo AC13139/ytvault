@@ -707,7 +707,9 @@ func downloadArgsFor(videoURL, template, client, videoFormat string) []string {
 	return append(args,
 		"-f", videoFormat,
 		"--merge-output-format", "mp4",
-		"--no-warnings",
+		// The warnings are not suppressed: they say what to look at
+		// (an expired cookie, a missing format) and the failure message
+		// of the task is the only place a user sees them (Issue #64).
 		"--print", "after_move:filepath",
 		"--socket-timeout", "30",
 		"--retries", "3",

@@ -426,3 +426,54 @@ func TestTouchSchedule(t *testing.T) {
 		t.Fatalf("NextRunAt = %v, want %v", sched.NextRunAt, expectedNext)
 	}
 }
+
+// TestResumeTaskQueuesTheTaskForAContinuation: a task that continues from
+// the bytes it already fetched is queued, and a retry starts from the top
+// (Issue #64).
+func TestResumeTaskQueuesTheTaskForAContinuation(t *testing.T) {
+	s := newTestStore(t)
+	src, _ := createTestSource(t, s, "https://www.youtube.com/watch?v=abc123")
+	items, err := s.CreateMediaItems([]models.MediaItem{{
+		SourceID: src.ID,
+		VideoID:  "abc123",
+		Title:    "One",
+		URL:      "https://www.youtube.com/watch?v=abc123",
+		Status:   models.MediaItemStatusPending,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateDownloadTask(items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FailTask(task.ID, "network", "cut off"); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed, err := s.ResumeTask(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != models.TaskStatusQueued {
+		t.Fatalf("status = %s, want queued", resumed.Status)
+	}
+	if !resumed.Resume {
+		t.Fatal("the task was queued without the resume mark")
+	}
+	if resumed.ResumeAttempts != 0 {
+		t.Fatalf("resume attempts = %d, want 0", resumed.ResumeAttempts)
+	}
+
+	// A retry starts from the top: the resume mark is gone.
+	if err := s.FailTask(task.ID, "network", "cut off again"); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := s.RequeueTask(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.Resume || retried.ResumeAttempts != 0 {
+		t.Fatalf("a retry kept the resume mark: %+v", retried)
+	}
+}

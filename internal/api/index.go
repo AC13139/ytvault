@@ -627,6 +627,14 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			)
 		}
 		if t.Status == models.TaskStatusFailed {
+			// A download that was cut off keeps the bytes it fetched:
+			// it can be continued instead of fetched again (Issue #64).
+			if a.worker.ResumeAvailable(t) {
+				action += fmt.Sprintf(
+					`<button class="btn-sm btn-green" onclick="withLoading(this,()=>resumeTask('%s'))">Resume</button> `,
+					html.EscapeString(t.ID),
+				)
+			}
 			action += fmt.Sprintf(
 				`<button class="btn-sm btn-blue" onclick="withLoading(this,()=>retryTask('%s'))">Retry</button> `,
 				html.EscapeString(t.ID),
@@ -2186,6 +2194,11 @@ async function downloadAll(){
 async function retryTask(taskId){
   const res=await fetch('/api/v1/tasks/'+taskId+'/retry',{method:'POST'});
   if(res.ok||res.status===202){toast('Retrying…','ok');setTimeout(()=>location.reload(),400);}
+  else{const d=await res.json();toast('Failed: '+(d.error?.message||''),'err');}
+}
+async function resumeTask(taskId){
+  const res=await fetch('/api/v1/tasks/'+taskId+'/resume',{method:'POST'});
+  if(res.ok||res.status===202){toast('Queued to resume…','ok');setTimeout(()=>location.reload(),400);}
   else{const d=await res.json();toast('Failed: '+(d.error?.message||''),'err');}
 }
 async function cancelTask(taskId){

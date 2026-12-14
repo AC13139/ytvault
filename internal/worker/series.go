@@ -337,13 +337,40 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 	*ep = mediaserver.LocalizeEpisode(*ep, filepath.Ext(ep.VideoPath), "")
 
 	// Download to a private staging dir, then finalize atomically.
-	staging := filepath.Join(w.downloadDir, ".staging", task.ID)
+	staging := stagingDir(w.downloadDir, task.ID)
 	if err := os.MkdirAll(staging, 0o755); err != nil {
 		return fmt.Errorf("create staging dir: %w", err)
 	}
-	defer os.RemoveAll(staging)
+	// The staging dir holds what an earlier attempt already fetched. A task
+	// that resumes keeps it, so yt-dlp continues where it stopped; every
+	// other attempt starts from the top (Issue #64).
+	if task.Resume {
+		if stagingBytes(staging) == 0 {
+			log.Printf("worker: task %s has nothing to resume from; it downloads from the start", task.ID)
+			task.Resume = false
+		}
+	} else {
+		if err := clearStaging(staging); err != nil {
+			return fmt.Errorf("clear staging dir: %w", err)
+		}
+	}
+	// The staging dir is emptied when the download is done with it. A
+	// failure that leaves a partial download behind keeps it, so that the
+	// next attempt can continue from there.
+	keepStaging := false
+	defer func() {
+		if !keepStaging {
+			os.RemoveAll(staging)
+		}
+	}()
 	staged, err := ytdlp.Download(ctx, item.URL, staging, "%(id)s.%(ext)s", cfg.VideoFormat)
 	if err != nil {
+		// A transfer that was cut off leaves its payload behind: the next
+		// attempt continues from it instead of fetching the same bytes
+		// again (Issue #64).
+		if stagingBytes(staging) > 0 {
+			keepStaging = true
+		}
 		dlErr := fmt.Errorf("download %s: %w", item.URL, err)
 		_ = w.store.UpdateMediaItemFailure(item.ID, models.MediaItemStatusFailed, "", failureCode(dlErr), dlErr.Error())
 		return dlErr
@@ -371,6 +398,11 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 			if rbErr := mediaserver.MoveFile(aside, item.FilePath); rbErr != nil {
 				log.Printf("worker: could not put the previous file back: %v", rbErr)
 			}
+		}
+		// The downloaded file is worth keeping: the next attempt can put
+		// it in place without fetching it again (Issue #64).
+		if stagingBytes(staging) > 0 {
+			keepStaging = true
 		}
 		// The item must not stay in "downloading": the task failed, and
 		// the reason belongs to the item the user can retry.
