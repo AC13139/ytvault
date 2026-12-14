@@ -122,6 +122,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/tasks/{id}/execute", a.handleExecuteTask)
 	mux.HandleFunc("POST /api/v1/tasks/{id}/cancel", a.handleCancelTask)
 	mux.HandleFunc("POST /api/v1/tasks/{id}/retry", a.handleRetryTask)
+	mux.HandleFunc("POST /api/v1/tasks/{id}/resume", a.handleResumeTask)
 	mux.HandleFunc("DELETE /api/v1/tasks/{id}", a.handleDeleteTask)
 	mux.HandleFunc("DELETE /api/v1/tasks", a.handleDeleteCompletedTasks)
 	mux.HandleFunc("POST /api/v1/tasks/stop-all", a.handleStopAllRunning)
@@ -885,7 +886,18 @@ func (a *App) handleDownloadAllPending(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleDeleteMedia(w http.ResponseWriter, r *http.Request) {
-	deleted, err := a.store.DeleteMediaItem(r.PathValue("id"))
+	id := r.PathValue("id")
+	// The bytes an interrupted download left behind go with the media
+	// item: its tasks are removed with it (Issue #64).
+	var partialTasks []models.Task
+	for _, t := range a.store.ListTasks() {
+		if t.Type == "download" && t.EntityID == id &&
+			(t.Status == models.TaskStatusSucceeded || t.Status == models.TaskStatusFailed) {
+			partialTasks = append(partialTasks, t)
+		}
+	}
+	a.worker.DiscardTasksData(partialTasks)
+	deleted, err := a.store.DeleteMediaItem(id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "delete_failed", err.Error())
 		return
@@ -1179,6 +1191,23 @@ func (a *App) handleImageSearch(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// The bytes of interrupted downloads go with the media items the
+	// source takes with it (Issue #64).
+	mediaIDs := map[string]bool{}
+	for _, m := range a.store.ListMediaItemsBySource(id) {
+		mediaIDs[m.ID] = true
+	}
+	var partialTasks []models.Task
+	for _, t := range a.store.ListTasks() {
+		if t.Type == "download" && mediaIDs[t.EntityID] &&
+			(t.Status == models.TaskStatusSucceeded || t.Status == models.TaskStatusFailed) {
+			partialTasks = append(partialTasks, t)
+		}
+	}
+	a.worker.DiscardTasksData(partialTasks)
+	for _, t := range partialTasks {
+		_ = a.store.SetTaskPartialBytes(t.ID, 0)
+	}
 	// Clean up poster before deleting source
 	if src, ok := a.store.GetSource(id); ok && src.PosterPath != "" {
 		os.Remove(src.PosterPath)
@@ -1192,9 +1221,15 @@ func (a *App) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	task, known := a.store.GetTask(id)
 	if err := a.store.DeleteTask(id); err != nil {
 		writeError(w, http.StatusBadRequest, "delete_failed", err.Error())
 		return
+	}
+	// The bytes an interrupted download left behind go with the task:
+	// nobody can continue them once the task is gone (Issue #64).
+	if known {
+		a.worker.DiscardTaskData(task)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1255,14 +1290,68 @@ func (a *App) handleRetryTask(w http.ResponseWriter, r *http.Request) {
 	}
 	started, err := a.worker.StartTask(requeued.ID)
 	if err != nil {
-		writeJSON(w, http.StatusAccepted, map[string]any{"task": requeued, "message": "requeued"})
+		// The task is queued, but nobody runs it yet: say so instead of
+		// reporting a success that did not happen.
+		writeError(w, http.StatusConflict, "retry_failed",
+			"the task was queued but could not be started: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"task": started})
+}
+
+// handleResumeTask puts a failed download back into the queue to continue
+// from the bytes its last attempt already fetched (Issue #64).
+//
+// The task is queued, not started on the spot: it waits for its turn and
+// for the download interval like every other download.
+func (a *App) handleResumeTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	task, ok := a.store.GetTask(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "task not found")
+		return
+	}
+	if task.Type != "download" {
+		writeError(w, http.StatusBadRequest, "not_resumable", "only a download task can be resumed")
+		return
+	}
+	if task.Status != models.TaskStatusFailed {
+		writeError(w, http.StatusBadRequest, "not_resumable",
+			fmt.Sprintf("can only resume a failed task, current: %s", task.Status))
+		return
+	}
+	if !a.worker.ResumeAvailable(task) {
+		writeError(w, http.StatusBadRequest, "not_resumable",
+			"there is nothing to resume: the partial files are gone")
+		return
+	}
+	requeued, err := a.store.ResumeTask(id)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "resume_failed", err.Error())
+		return
+	}
+	started, err := a.worker.StartTask(requeued.ID)
+	if err != nil {
+		// The task is queued, but nobody runs it yet: say so instead of
+		// reporting a success that did not happen.
+		writeError(w, http.StatusConflict, "resume_failed",
+			"the task was queued but could not be started: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"task": started})
 }
 
 func (a *App) handleDeleteCompletedTasks(w http.ResponseWriter, _ *http.Request) {
+	var cleared []models.Task
+	for _, task := range a.store.ListTasks() {
+		if task.Status == models.TaskStatusSucceeded || task.Status == models.TaskStatusFailed {
+			cleared = append(cleared, task)
+		}
+	}
 	removed := a.store.DeleteCompletedTasks()
+	// The bytes an interrupted download left behind go with the tasks that
+	// are cleared (Issue #64).
+	a.worker.DiscardTasksData(cleared)
 	writeJSON(w, http.StatusOK, map[string]any{"removed": removed})
 }
 

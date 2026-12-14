@@ -218,3 +218,28 @@ func TestDownloadArgsCarryTheSleepPreset(t *testing.T) {
 		}
 	}
 }
+
+// TestClassifyIgnoresTheWarnings: a warning says what to look at, not why
+// the run failed. An expired cookie must not turn a network failure into a
+// login problem (Issue #64).
+func TestClassifyIgnoresTheWarnings(t *testing.T) {
+	stderr := "WARNING: [youtube] The provided YouTube account cookies are no longer valid.\n" +
+		"ERROR: unable to download video data: <urlopen error timed out>"
+	if got := Classify(stderr); got != KindNetwork {
+		t.Fatalf("Classify = %q, want %q", got, KindNetwork)
+	}
+}
+
+// TestTruncateStderrKeepsTheEnd: the reason a download failed is in the
+// last lines of its output, and the beginning is the progress of the
+// transfer that came before it (Issue #64).
+func TestTruncateStderrKeepsTheEnd(t *testing.T) {
+	stderr := strings.Repeat("x", maxStderrInMessage) + "ERROR: the reason"
+	got := truncateStderr(stderr)
+	if !strings.HasSuffix(got, "ERROR: the reason") {
+		t.Fatalf("the reason was cut away: %q", got[len(got)-40:])
+	}
+	if len(got) > maxStderrInMessage+4 {
+		t.Fatalf("the message is %d characters long, want about %d", len(got), maxStderrInMessage)
+	}
+}

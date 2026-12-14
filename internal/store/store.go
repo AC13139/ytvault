@@ -512,6 +512,9 @@ func (s *Store) SucceedTask(id string) error {
 		task.Status = models.TaskStatusSucceeded
 		task.UpdatedAt = now
 		task.CompletedAt = &now
+		// The download is done: there is nothing left to continue from
+		// (Issue #64).
+		task.PartialBytes = 0
 		return s.saveLocked()
 	}
 	return fmt.Errorf("task %s not found", id)
@@ -1083,6 +1086,9 @@ func (s *Store) CreateIndexTask(sourceID string, autoDownload bool, dateAfter st
 }
 
 // RequeueTask resets a failed task back to queued status.
+//
+// The task starts from the top: whatever an earlier attempt had fetched is
+// not resumed by a retry (Issue #64).
 func (s *Store) RequeueTask(id string) (models.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1095,6 +1101,9 @@ func (s *Store) RequeueTask(id string) (models.Task, error) {
 			return models.Task{}, fmt.Errorf("can only retry failed tasks, current: %s", task.Status)
 		}
 		task.Status = models.TaskStatusQueued
+		task.Resume = false
+		task.ResumeAttempts = 0
+		task.PartialBytes = 0
 		task.ErrorCode = ""
 		task.ErrorMessage = ""
 		task.UpdatedAt = time.Now().UTC()
@@ -1105,6 +1114,77 @@ func (s *Store) RequeueTask(id string) (models.Task, error) {
 		return *task, nil
 	}
 	return models.Task{}, fmt.Errorf("task %s not found", id)
+}
+
+// ResumeTask puts a failed task back into the queue to continue from the
+// bytes its last attempt already fetched (Issue #64).
+//
+// The count of the automatic resumes is kept: a person may continue the
+// download by hand as often as they like, but the task does not go on
+// continuing itself.
+func (s *Store) ResumeTask(id string) (models.Task, error) {
+	return s.requeueWithResume(id, -1)
+}
+
+// RequeueForResume puts a task back into the queue to continue from the
+// bytes its last attempt already fetched, and keeps the count of the
+// automatic resumes (Issue #64).
+func (s *Store) RequeueForResume(id string, attempts int) (models.Task, error) {
+	return s.requeueWithResume(id, attempts)
+}
+
+// requeueWithResume is the shared body of the two ways back into the queue.
+//
+// A task that is running is accepted as well: the attempt that has just
+// failed requeues itself before it reports the failure. A count of -1 keeps
+// the count the task already has.
+func (s *Store) requeueWithResume(id string, attempts int) (models.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Tasks {
+		task := &s.state.Tasks[i]
+		if task.ID != id {
+			continue
+		}
+		if task.Status != models.TaskStatusFailed && task.Status != models.TaskStatusRunning {
+			return models.Task{}, fmt.Errorf("can only requeue a failed task, current: %s", task.Status)
+		}
+		task.Status = models.TaskStatusQueued
+		task.Resume = true
+		if attempts >= 0 {
+			task.ResumeAttempts = attempts
+		}
+		task.ErrorCode = ""
+		task.ErrorMessage = ""
+		task.UpdatedAt = time.Now().UTC()
+		task.CompletedAt = nil
+		if err := s.saveLocked(); err != nil {
+			return models.Task{}, err
+		}
+		return *task, nil
+	}
+	return models.Task{}, fmt.Errorf("task %s not found", id)
+}
+
+// SetTaskPartialBytes records how many bytes the last attempt of a
+// download left on disk. Those bytes are what a resume continues from
+// (Issue #64).
+func (s *Store) SetTaskPartialBytes(id string, n int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Tasks {
+		task := &s.state.Tasks[i]
+		if task.ID != id {
+			continue
+		}
+		if task.PartialBytes == n {
+			return nil
+		}
+		task.PartialBytes = n
+		task.UpdatedAt = time.Now().UTC()
+		return s.saveLocked()
+	}
+	return fmt.Errorf("task %s not found", id)
 }
 
 // DeleteTask removes a single completed task.

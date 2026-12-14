@@ -26,6 +26,7 @@ Self-hosted YouTube archive system. Add channels, playlists, or individual video
 - **YouTube search** — search YouTube directly from the app to discover content
 - **Indexing** — scans a source with `yt-dlp` and stores all video metadata
 - **Downloading** — downloads video+audio merged to MP4 via `ffmpeg`
+- **Interrupted downloads** — a download that is cut off keeps the bytes it fetched; the task continues from them on its own (up to three times) or on demand with **Resume**
 - **Scheduler** — set per-source intervals (1h–1 week); auto-download newly found videos
 - **Media management** — pin videos, per-source retention policies, auto-cleanup
 - **Series mode (Emby / Jellyfin)** — organize downloads as TV shows: `Series/<name>/Season …/` folders, `tvshow.nfo` + episode `.nfo` metadata, thumbnails, year/month/week seasons, stable date-based episode numbers, and a one-time migration for existing libraries
@@ -222,7 +223,8 @@ Monitor all index and download operations.
 
 - **Start** — manually start a queued task
 - **Stop** — cancel a running task (kills the yt-dlp process)
-- **Retry** — re-queue a failed task
+- **Retry** — re-queue a failed task, downloading it from the start
+- **Resume** — continue a download that was cut off, from the bytes it already fetched (only offered when there are partial files)
 - **Stop running** / **Retry failed** / **Clear completed** — bulk actions
 - Filter by status (Queued / Running / Succeeded / Failed)
 - Sort by created, updated or entry title
@@ -470,7 +472,8 @@ docker compose exec ytvault nfoclean --root /downloads --state /data/state.json 
 | `GET` | `/api/v1/tasks/queue` | Queue state: queued/running counts and when the next download starts |
 | `POST` | `/api/v1/tasks/{id}/start` | Start a queued task |
 | `POST` | `/api/v1/tasks/{id}/cancel` | Cancel a running task |
-| `POST` | `/api/v1/tasks/{id}/retry` | Retry a failed task |
+| `POST` | `/api/v1/tasks/{id}/retry` | Retry a failed task (from the start) |
+| `POST` | `/api/v1/tasks/{id}/resume` | Continue a failed download from the bytes it already fetched (queued like any other download) |
 | `POST` | `/api/v1/tasks/{id}/run` | Stub-complete a task (legacy/testing) |
 | `POST` | `/api/v1/tasks/{id}/execute` | Execute with mode: `stub` or `fail_stub` |
 | `DELETE` | `/api/v1/tasks/{id}` | Remove a completed task |

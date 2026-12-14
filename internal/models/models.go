@@ -102,7 +102,19 @@ type Task struct {
 	Result       string     `json:"result,omitempty"`       // compact JSON summary set on completion
 	ErrorCode    string     `json:"errorCode,omitempty"`
 	ErrorMessage string     `json:"errorMessage,omitempty"`
-	CreatedAt    time.Time  `json:"createdAt"`
+	// Resume asks the worker to continue from the bytes an earlier attempt
+	// already fetched, instead of downloading the video from the start
+	// (Issue #64).
+	Resume bool `json:"resume,omitempty"`
+	// ResumeAttempts counts the automatic resumes of this task. A task
+	// that failed to resume three times stops and waits for a person
+	// (Issue #64).
+	ResumeAttempts int `json:"resumeAttempts,omitempty"`
+	// PartialBytes is the number of bytes the last attempt of this
+	// download left on disk. A task with bytes can be continued
+	// (Issue #64).
+	PartialBytes int64     `json:"partialBytes,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
 	// UpdatedAt is the moment the status last changed. It is zero for
 	// tasks that were stored before this field existed.
 	UpdatedAt   time.Time  `json:"updatedAt"`
