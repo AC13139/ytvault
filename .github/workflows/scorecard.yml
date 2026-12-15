@@ -2,7 +2,12 @@ name: Scorecard Supply-Chain Security
 
 # OpenSSF Scorecard — measures how well the project follows supply-chain
 # security practices (branch protection, pinned dependencies, signed releases).
-# Free for public repositories.
+#
+# The scorecard API and the commit history it reads are a feature of the
+# free plan for public repositories. The repository is private now, so the
+# results are not published to the OpenSSF API, and the analysis may fail
+# on the GraphQL query for the commit history without failing the workflow.
+# The SARIF file is kept as an artifact either way.
 # https://github.com/ossf/scorecard/blob/main/docs/checks.md
 
 on:
@@ -34,10 +39,18 @@ jobs:
 
       - name: Run analysis
         uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        # The analysis reads the commit history through the GraphQL API.
+        # For a private repository GitHub refuses that query for the
+        # workflow token now and then ("Resource not accessible by
+        # integration"), which is not a finding about the project. The step
+        # is therefore allowed to fail while the repository is private.
+        continue-on-error: ${{ github.event.repository.private == true }}
         with:
           results_file: results.sarif
           results_format: sarif
-          publish_results: true
+          # The OpenSSF Scorecard API takes the results of public
+          # repositories only, so a private one is not published there.
+          publish_results: ${{ github.event.repository.private == false }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -93,8 +93,16 @@ jobs:
           cache-to: type=gha,mode=max
           no-cache-filters: runtime
 
-      # SLSA provenance for the published image (free for public repositories).
+      # SLSA provenance for the published image.
+      #
+      # Artifact attestations are a feature of the free plan for public
+      # repositories only: for a private repository the API answers 404, and
+      # the step would fail the release after the image was pushed. The step
+      # is therefore skipped while the repository is private and runs again
+      # as soon as it is public. The provenance that buildx writes into the
+      # image itself does not depend on it.
       - name: Attest build provenance
+        if: ${{ github.event.repository.private == false }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/ytvault
