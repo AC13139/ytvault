@@ -22,13 +22,14 @@ import (
 	"strings"
 
 	"ytvault/internal/models"
+	"ytvault/internal/store"
 )
 
 // maxAutoResumes is how often a task continues on its own after a transfer
-// was cut off. Three tries are enough for a flaky connection; more than
-// that would keep hammering YouTube for a download that is not going to
-// work (Issue #64).
-const maxAutoResumes = 3
+// was cut off when the setting does not say otherwise. Three tries are
+// enough for a flaky connection; more than that would keep hammering
+// YouTube for a download that is not going to work (Issue #64, #68).
+const maxAutoResumes = store.DefaultMaxResumeTimes
 
 // resumableFailures are the failures a download continues from on its own.
 //
@@ -258,17 +259,32 @@ func (w *Worker) ResumeAvailable(task models.Task) bool {
 // canAutoResume reports whether the task may continue on its own: it has
 // partial files on disk, the failure is one that a second attempt gets
 // past, and it has not used up its automatic resumes.
+//
+// The count is the one the task carries: it is one when the task became a
+// candidate and one more for every attempt that started running. The task
+// is given up on once the count is over the limit, so that it does not
+// talk to YouTube again (Issue #68).
 func (w *Worker) canAutoResume(task models.Task, code string, bytes int64) bool {
 	if task.Type != "download" {
 		return false
 	}
-	if task.ResumeAttempts >= maxAutoResumes {
+	if task.ResumeAttempts > w.maxResumeTimes() {
 		return false
 	}
 	if !resumableFailures[code] {
 		return false
 	}
 	return bytes > 0
+}
+
+// maxResumeTimes is how often a task continues on its own, as the setting
+// says (Issue #68).
+func (w *Worker) maxResumeTimes() int {
+	n := w.store.GetConfig().MaxResumeTimes
+	if n < 1 {
+		n = maxAutoResumes
+	}
+	return n
 }
 
 // DiscardTaskData drops the bytes a task left on disk.

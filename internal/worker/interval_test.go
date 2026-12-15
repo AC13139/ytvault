@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -305,5 +306,221 @@ func TestATaskThatWasCutOffIsQueuedAgainToContinue(t *testing.T) {
 		t.Fatalf("the task was not queued again to continue: %+v", got)
 	}
 
+	waitForTaskStop(t, w, s, task.ID)
+}
+
+// TestTheTaskIsGivenUpAfterMaxResumeTimes: a download that is cut off
+// continues on its own, but only as often as the setting says. After that
+// the task fails for good instead of talking to YouTube again
+// (Issue #68).
+func TestTheTaskIsGivenUpAfterMaxResumeTimes(t *testing.T) {
+	fakeCutOffYTDLP(t)
+
+	w, s := newTestWorker(t)
+	if err := s.UpdateConfig(models.Config{
+		MaxConcurrent:           1,
+		DownloadIntervalSeconds: 1,
+		MaxResumeTimes:          1,
+		Series: &models.SeriesSettings{
+			Enabled:           true,
+			RootFolder:        "Series",
+			SeasonGranularity: "year",
+			EpisodeNumbering:  "date",
+			WriteNFO:          false,
+			WriteThumbnails:   false,
+			EpisodeFileFormat: models.DefaultEpisodeFileFormat,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := s.AddVideoToCollection(src.ID, "vid1", "One", "https://www.youtube.com/watch?v=vid1", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateDownloadTask(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.StartTask(task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The task is given up on: it fails for good.
+	gaveUp := false
+	for i := 0; i < 300; i++ {
+		got, ok := s.GetTask(task.ID)
+		if ok && got.Status == models.TaskStatusFailed {
+			gaveUp = true
+			// The count is one for the attempt that became a candidate
+			// and one more for the attempt that ran.
+			if got.ResumeAttempts != 2 {
+				t.Fatalf("resume attempts = %d, want 2", got.ResumeAttempts)
+			}
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !gaveUp {
+		got, _ := s.GetTask(task.ID)
+		t.Fatalf("the task was not given up on: %+v", got)
+	}
+
+	waitForTaskStop(t, w, s, task.ID)
+}
+
+// fakeLoggingCutOffYTDLP is fakeCutOffYTDLP, but it writes the path of
+// every download it starts into a log file, so that a test can see in
+// which order the downloads ran (Issue #68).
+func fakeLoggingCutOffYTDLP(t *testing.T, logPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"out=''\n" +
+		"prev=''\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$prev\" = '-o' ]; then out=\"$a\"; fi\n" +
+		"  prev=\"$a\"\n" +
+		"done\n" +
+		"if [ -n \"$out\" ]; then\n" +
+		"  printf '%s\\n' \"$out\" >> " + logPath + "\n" +
+		"  printf 'the bytes that arrived' > \"$out.part\"\n" +
+		"fi\n" +
+		"echo 'ERROR: unable to download video data: <urlopen error timed out>' >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestAContinuedDownloadRunsBeforeTheWaitingOnes: a download that was cut
+// off continues at the front of the queue. The task that waits behind it
+// must not take the slot the continuation is entitled to (Issue #68).
+func TestAContinuedDownloadRunsBeforeTheWaitingOnes(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "downloads.log")
+	fakeLoggingCutOffYTDLP(t, logPath)
+
+	w, s := newTestWorker(t)
+	if err := s.UpdateConfig(models.Config{
+		MaxConcurrent:           1,
+		DownloadIntervalSeconds: 1,
+		MaxResumeTimes:          1,
+		Series: &models.SeriesSettings{
+			Enabled:           true,
+			RootFolder:        "Series",
+			SeasonGranularity: "year",
+			EpisodeNumbering:  "date",
+			WriteNFO:          false,
+			WriteThumbnails:   false,
+			EpisodeFileFormat: models.DefaultEpisodeFileFormat,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := s.AddVideoToCollection(src.ID, "vid1", "One", "https://www.youtube.com/watch?v=vid1", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := s.AddVideoToCollection(src.ID, "vid2", "Two", "https://www.youtube.com/watch?v=vid2", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutOff, err := s.CreateDownloadTask(first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting, err := s.CreateDownloadTask(second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The first task starts and is cut off. The second one queues behind
+	// it.
+	if _, err := w.StartTask(cutOff.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 300; i++ {
+		got, ok := s.GetTask(cutOff.ID)
+		if ok && got.Status == models.TaskStatusRunning {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := w.StartTask(waiting.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The continuation of the first task runs before the second task gets
+	// the slot. The staging dir of a task is in the path of its download.
+	cutOffPath := stagingDir(w.downloadDir, cutOff.ID)
+	waitingPath := stagingDir(w.downloadDir, waiting.ID)
+	order := ""
+	for i := 0; i < 600; i++ {
+		data, err := os.ReadFile(logPath)
+		if err == nil {
+			order = string(data)
+		}
+		if strings.Count(order, cutOffPath) >= 2 && strings.Contains(order, waitingPath) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	firstRun := strings.Index(order, cutOffPath)
+	secondRun := strings.Index(order[firstRun+1:], cutOffPath)
+	other := strings.Index(order, waitingPath)
+	if firstRun < 0 || secondRun < 0 {
+		t.Fatalf("the first task did not continue: %q", order)
+	}
+	if other >= 0 && other < firstRun+1+secondRun {
+		t.Fatalf("the waiting task ran before the continuation: %q", order)
+	}
+
+	waitForTaskStop(t, w, s, cutOff.ID)
+	waitForTaskStop(t, w, s, waiting.ID)
+}
+
+// TestTheQueuedDownloadsArePickedUpAgain: a restart stops the attempts
+// that were waiting for a slot, and the tasks stay queued. Nothing else
+// would run them, so the worker picks them up again (Issue #68).
+func TestTheQueuedDownloadsArePickedUpAgain(t *testing.T) {
+	// A yt-dlp that fails at once, so that the task is done without
+	// touching the network.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte("#!/bin/sh\necho 'ERROR: nope' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	w, s := newTestWorker(t)
+	if err := s.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 300}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := s.AddVideoToCollection(src.ID, "vid1", "One", "https://www.youtube.com/watch?v=vid1", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateDownloadTask(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The task is queued, but nobody runs it: this is what a restart
+	// leaves behind.
+	if got := w.DispatchQueuedDownloads(); got != 1 {
+		t.Fatalf("picked up %d task(s), want 1", got)
+	}
+
+	// The task is on its way.
 	waitForTaskStop(t, w, s, task.ID)
 }

@@ -1510,6 +1510,17 @@ tr[data-status="queued"] td{opacity:0.6}
     </div>
     <p class="src-meta" style="margin:0 0 10px 0">The gap between two yt-dlp runs. YouTube counts the requests of a session, and a burst of them is what gets the session limited — a longer interval means fewer videos per hour but a safer session.</p>
     <div class="form-row">
+      <label>Max resume times</label>
+      <select id="cfg-maxresume">
+        <option value="1">1</option>
+        <option value="2">2</option>
+        <option value="3">3</option>
+        <option value="5">5</option>
+        <option value="10">10</option>
+      </select>
+    </div>
+    <p class="src-meta" style="margin:0 0 10px 0">How often a download that was cut off continues on its own before it is given up. A task that continues goes to the front of the queue, so it does not wait behind everything that was queued after it — and it holds the download slot while it does.</p>
+    <div class="form-row">
       <label>Default retention</label>
       <select id="cfg-retention">
         <option value="0">Keep forever</option>
@@ -2421,6 +2432,7 @@ async function loadConfig(){
     setSelect('cfg-format',c.videoFormat||'');
     setSelect('cfg-concurrent',String(c.maxConcurrent||1));
     setSelect('cfg-interval',String(c.downloadIntervalSeconds||5));
+    setSelect('cfg-maxresume',String(c.maxResumeTimes||3));
     setSelect('cfg-retention',String(c.defaultRetentionDays||0));
     document.getElementById('cfg-pl-folder').checked=c.playlistFolderOverride!==false;
     document.getElementById('cfg-pl-file').checked=c.playlistFileOverride!==false;
@@ -2455,6 +2467,7 @@ async function saveConfig(){
     videoFormat:document.getElementById('cfg-format').value,
     maxConcurrent:parseInt(document.getElementById('cfg-concurrent').value)||1,
     downloadIntervalSeconds:parseInt(document.getElementById('cfg-interval').value)||5,
+    maxResumeTimes:parseInt(document.getElementById('cfg-maxresume').value)||3,
     defaultRetentionDays:parseInt(document.getElementById('cfg-retention').value)||0,
     series:seriesConfigBody()
   };

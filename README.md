@@ -26,7 +26,7 @@ Self-hosted YouTube archive system. Add channels, playlists, or individual video
 - **YouTube search** — search YouTube directly from the app to discover content
 - **Indexing** — scans a source with `yt-dlp` and stores all video metadata
 - **Downloading** — downloads video+audio merged to MP4 via `ffmpeg`
-- **Interrupted downloads** — a download that is cut off keeps the bytes it fetched; the task continues from them on its own (up to three times) or on demand with **Resume**
+- **Interrupted downloads** — a download that is cut off keeps the bytes it fetched; the task continues from them on its own (up to *Max resume times*, three by default) or on demand with **Resume**. A task that continues goes to the front of the download queue, so it does not wait behind everything that was queued after it. The queue is rebuilt when the app starts, so a restart does not lose the tasks that were waiting for their turn
 - **Scheduler** — set per-source intervals (1h–1 week); auto-download newly found videos
 - **Media management** — pin videos, per-source retention policies, auto-cleanup
 - **Series mode (Emby / Jellyfin)** — organize downloads as TV shows: `Series/<name>/Season …/` folders, `tvshow.nfo` + episode `.nfo` metadata, thumbnails, year/month/week seasons, stable date-based episode numbers, and a one-time migration for existing libraries
@@ -259,6 +259,7 @@ Configure download behavior and appearance.
 - **Video quality** — Best MP4, Best any, 1080p, 720p, Audio only
 - **Max concurrent downloads** — 1 to 5 parallel downloads
 - **Download interval** — the gap between two yt-dlp runs (5 seconds to 10 minutes). A longer interval means fewer requests per hour and a session that is less likely to get rate-limited
+- **Max resume times** — how often a download that was cut off continues on its own (1 to 10, default 3). A task that continues goes to the front of the queue, so it does not wait behind everything that was queued after it
 - **Default retention** — global cleanup policy (per-source can override)
 
 ---
@@ -473,13 +474,13 @@ docker compose exec ytvault nfoclean --root /downloads --state /data/state.json 
 | `POST` | `/api/v1/tasks/{id}/start` | Start a queued task |
 | `POST` | `/api/v1/tasks/{id}/cancel` | Cancel a running task |
 | `POST` | `/api/v1/tasks/{id}/retry` | Retry a failed task (from the start) |
-| `POST` | `/api/v1/tasks/{id}/resume` | Continue a failed download from the bytes it already fetched (queued like any other download) |
+| `POST` | `/api/v1/tasks/{id}/resume` | Continue a failed download from the bytes it already fetched (queued at the front of the download queue) |
 | `POST` | `/api/v1/tasks/{id}/run` | Stub-complete a task (legacy/testing) |
 | `POST` | `/api/v1/tasks/{id}/execute` | Execute with mode: `stub` or `fail_stub` |
 | `DELETE` | `/api/v1/tasks/{id}` | Remove a completed task |
 | `DELETE` | `/api/v1/tasks` | Clear all completed tasks |
 | `POST` | `/api/v1/tasks/stop-all` | Cancel all running tasks |
-| `POST` | `/api/v1/tasks/retry-failed` | Retry all failed tasks |
+| `POST` | `/api/v1/tasks/retry-failed` | Retry all failed tasks (a task with partial files continues from them) |
 
 ### Schedules
 
