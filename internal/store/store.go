@@ -477,7 +477,30 @@ func (s *Store) GetTask(id string) (models.Task, bool) {
 	return models.Task{}, false
 }
 
+// ListQueuedDownloadTasks returns the download tasks that are waiting for
+// their turn.
+//
+// A restart stops the attempts that were waiting for a slot: their
+// goroutines die with the process, and the tasks stay queued. Nobody else
+// would run them, so the queue is rebuilt when the app starts (Issue #68).
+func (s *Store) ListQueuedDownloadTasks() []models.Task {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []models.Task
+	for _, t := range s.state.Tasks {
+		if t.Type == "download" && t.Status == models.TaskStatusQueued {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // MarkTaskRunning atomically transitions a task from queued → running.
+//
+// A task that continues on its own counts the attempt here: the counter
+// says how many automatic resumes it has used, and counting it when the
+// attempt really starts means that the attempt is only spent when it runs
+// (Issue #68).
 func (s *Store) MarkTaskRunning(id string) (models.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -490,6 +513,10 @@ func (s *Store) MarkTaskRunning(id string) (models.Task, error) {
 			return models.Task{}, &TaskNotRunnableError{ID: id, Status: task.Status}
 		}
 		task.Status = models.TaskStatusRunning
+		if task.AutoResume {
+			task.ResumeAttempts++
+			task.AutoResume = false
+		}
 		task.UpdatedAt = time.Now().UTC()
 		if err := s.saveLocked(); err != nil {
 			return models.Task{}, err
@@ -1102,6 +1129,7 @@ func (s *Store) RequeueTask(id string) (models.Task, error) {
 		}
 		task.Status = models.TaskStatusQueued
 		task.Resume = false
+		task.AutoResume = false
 		task.ResumeAttempts = 0
 		task.PartialBytes = 0
 		task.ErrorCode = ""
@@ -1123,22 +1151,25 @@ func (s *Store) RequeueTask(id string) (models.Task, error) {
 // download by hand as often as they like, but the task does not go on
 // continuing itself.
 func (s *Store) ResumeTask(id string) (models.Task, error) {
-	return s.requeueWithResume(id, -1)
+	return s.requeueWithResume(id, false)
 }
 
 // RequeueForResume puts a task back into the queue to continue from the
-// bytes its last attempt already fetched, and keeps the count of the
-// automatic resumes (Issue #64).
-func (s *Store) RequeueForResume(id string, attempts int) (models.Task, error) {
-	return s.requeueWithResume(id, attempts)
+// bytes its last attempt already fetched, on its own (Issue #64, #68).
+//
+// The task is marked as an automatic resume: the attempt is counted when
+// it starts running, so that a restart in between does not spend one.
+func (s *Store) RequeueForResume(id string) (models.Task, error) {
+	return s.requeueWithResume(id, true)
 }
 
 // requeueWithResume is the shared body of the two ways back into the queue.
 //
 // A task that is running is accepted as well: the attempt that has just
-// failed requeues itself before it reports the failure. A count of -1 keeps
-// the count the task already has.
-func (s *Store) requeueWithResume(id string, attempts int) (models.Task, error) {
+// failed requeues itself before it reports the failure. An automatic
+// resume starts its count at one; a manual one keeps the count the task
+// already has.
+func (s *Store) requeueWithResume(id string, auto bool) (models.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.state.Tasks {
@@ -1151,8 +1182,12 @@ func (s *Store) requeueWithResume(id string, attempts int) (models.Task, error) 
 		}
 		task.Status = models.TaskStatusQueued
 		task.Resume = true
-		if attempts >= 0 {
-			task.ResumeAttempts = attempts
+		task.AutoResume = auto
+		if auto && task.ResumeAttempts < 1 {
+			// The task becomes a candidate for an automatic resume: its
+			// count starts at one, and the attempt that runs adds one
+			// more (Issue #68).
+			task.ResumeAttempts = 1
 		}
 		task.ErrorCode = ""
 		task.ErrorMessage = ""
@@ -1260,6 +1295,19 @@ const (
 	MaxDownloadIntervalSeconds = 3600
 )
 
+// Bounds of the automatic resumes of a download that was cut off
+// (Issue #68).
+const (
+	// DefaultMaxResumeTimes is how often a task continued on its own
+	// before the setting existed.
+	DefaultMaxResumeTimes = 3
+	// MaxResumeTimesLimit caps the setting: a download that is cut off
+	// over and over would keep talking to YouTube, which is the thing
+	// that makes the session worse (Issue #28). The limit is the largest
+	// value the settings page offers.
+	MaxResumeTimesLimit = 10
+)
+
 // Folder naming presets (yt-dlp output template fragments)
 var FolderPresets = map[string]string{
 	"channel":       "%(uploader,channel,id)s",
@@ -1325,6 +1373,7 @@ func (s *Store) GetConfig() models.Config {
 			VideoFormat:             DefaultVideoFormat,
 			MaxConcurrent:           1,
 			DownloadIntervalSeconds: DefaultDownloadIntervalSeconds,
+			MaxResumeTimes:          DefaultMaxResumeTimes,
 		}
 		c.Series = defaultSeriesSettings()
 		return c
@@ -1354,6 +1403,14 @@ func (s *Store) GetConfig() models.Config {
 	}
 	if c.DownloadIntervalSeconds > MaxDownloadIntervalSeconds {
 		c.DownloadIntervalSeconds = MaxDownloadIntervalSeconds
+	}
+	// A stored config without the setting keeps the number of automatic
+	// resumes the app used before it existed.
+	if c.MaxResumeTimes <= 0 {
+		c.MaxResumeTimes = DefaultMaxResumeTimes
+	}
+	if c.MaxResumeTimes > MaxResumeTimesLimit {
+		c.MaxResumeTimes = MaxResumeTimesLimit
 	}
 	c.Series = applySeriesDefaults(c.Series)
 	return c
@@ -1407,6 +1464,14 @@ func (s *Store) UpdateConfig(cfg models.Config) error {
 	}
 	if cfg.DownloadIntervalSeconds > MaxDownloadIntervalSeconds {
 		cfg.DownloadIntervalSeconds = MaxDownloadIntervalSeconds
+	}
+	// The number of automatic resumes is clamped here as well as on read,
+	// so the file holds the value the worker will actually use.
+	if cfg.MaxResumeTimes <= 0 {
+		cfg.MaxResumeTimes = DefaultMaxResumeTimes
+	}
+	if cfg.MaxResumeTimes > MaxResumeTimesLimit {
+		cfg.MaxResumeTimes = MaxResumeTimesLimit
 	}
 	s.state.Config = &cfg
 	return s.saveLocked()

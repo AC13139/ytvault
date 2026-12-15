@@ -106,10 +106,15 @@ type Task struct {
 	// already fetched, instead of downloading the video from the start
 	// (Issue #64).
 	Resume bool `json:"resume,omitempty"`
-	// ResumeAttempts counts the automatic resumes of this task. A task
-	// that failed to resume three times stops and waits for a person
-	// (Issue #64).
+	// ResumeAttempts counts the automatic resumes of this task: it is one
+	// when the task becomes a candidate for one, and one more when that
+	// attempt starts running. A task whose count is over the limit stops
+	// and waits for a person (Issue #64, #68).
 	ResumeAttempts int `json:"resumeAttempts,omitempty"`
+	// AutoResume marks a task that is queued to continue on its own. The
+	// count is raised when the attempt starts running, so that the
+	// attempt is only spent when it really runs (Issue #68).
+	AutoResume bool `json:"autoResume,omitempty"`
 	// PartialBytes is the number of bytes the last attempt of this
 	// download left on disk. A task with bytes can be continued
 	// (Issue #64).
@@ -185,8 +190,12 @@ type Config struct {
 	DefaultRetentionDays   int    `json:"defaultRetentionDays,omitempty"`   // global default, 0 = keep forever
 	// DownloadIntervalSeconds is the minimum gap between two yt-dlp runs,
 	// in seconds. 0 means "not set" and falls back to the default.
-	DownloadIntervalSeconds int             `json:"downloadIntervalSeconds,omitempty"`
-	Series                  *SeriesSettings `json:"series,omitempty"` // global series defaults; nil = disabled
+	DownloadIntervalSeconds int `json:"downloadIntervalSeconds,omitempty"`
+	// MaxResumeTimes is how often a download that was cut off continues
+	// on its own before it is given up. 0 means "not set" and falls back
+	// to the default (Issue #68).
+	MaxResumeTimes int             `json:"maxResumeTimes,omitempty"`
+	Series         *SeriesSettings `json:"series,omitempty"` // global series defaults; nil = disabled
 }
 
 type State struct {
