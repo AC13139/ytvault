@@ -132,7 +132,7 @@ Set up recurring scans. Edit interval, date filter, and auto-download inline —
 Upload and validate YouTube cookies. Status indicator shows Valid/Expired/Missing. Browser-specific setup guides included.
 
 ### Settings
-Choose theme (YouTube 2026 or Classic), configure download templates, video quality, concurrent downloads, the download interval between two yt-dlp runs, and default retention policy.
+Choose theme (YouTube 2026 or Classic), configure download templates, video quality, concurrent downloads, the download interval between two yt-dlp runs, how often a cut-off download continues on its own, and default retention policy.
 
 ## Links
 

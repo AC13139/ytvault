@@ -30,8 +30,10 @@ type Worker struct {
 	// nextToken numbers the attempts, so that the bookkeeping of one
 	// attempt cannot delete the entry of the next one (Issue #64).
 	nextToken uint64
-	dlSem     chan struct{}          // download concurrency limiter
-	srcLocks  map[string]*sync.Mutex // sourceID → per-source serialization
+	// dlGate hands the download slots to the waiting downloads. A download
+	// that continues an earlier one gets the next free slot (Issue #68).
+	dlGate   *dlGate
+	srcLocks map[string]*sync.Mutex // sourceID → per-source serialization
 	// seriesMu serializes the freezing of the series directory names, so
 	// two sources organized at the same moment cannot be given the same
 	// one.
@@ -72,6 +74,47 @@ func New(s *store.Store, downloadDir string) *Worker {
 		cancels:     make(map[string]*dispatch),
 		srcLocks:    make(map[string]*sync.Mutex),
 	}
+}
+
+// DispatchQueuedDownloads hands the queued download tasks to the worker.
+//
+// A restart stops the attempts that were waiting for a slot: their
+// goroutines die with the process, and the tasks stay queued. Nothing else
+// would run them, so the queue is rebuilt when the app starts (Issue #68).
+//
+// The tasks that continue a download are put at the front of the queue, so
+// they do not wait behind the tasks that were queued after them.
+func (w *Worker) DispatchQueuedDownloads() int {
+	tasks := w.store.ListQueuedDownloadTasks()
+	started := 0
+	for _, t := range tasks {
+		if _, err := w.StartTask(t.ID); err != nil {
+			log.Printf("worker: could not pick up the queued task %s: %v", t.ID, err)
+			continue
+		}
+		started++
+	}
+	return started
+}
+
+// downloadGate returns the gate that hands out the download slots, and
+// tells it how many slots there are.
+//
+// The number of slots follows the setting, so a change of the setting
+// takes effect at the next download (Issue #28).
+func (w *Worker) downloadGate() *dlGate {
+	maxC := w.store.GetConfig().MaxConcurrent
+	if maxC < 1 {
+		maxC = 1
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.dlGate == nil {
+		w.dlGate = newDLGate(maxC)
+	} else {
+		w.dlGate.setSlots(maxC)
+	}
+	return w.dlGate
 }
 
 // sourceMutex returns the per-source lock, creating it on first use.
@@ -154,7 +197,7 @@ func (w *Worker) StartTask(taskID string) (models.Task, error) {
 	token := w.nextAttempt()
 	w.cancels[taskID] = &dispatch{cancel: cancel, token: token}
 	w.mu.Unlock()
-	w.run(ctx, cancel, token, task)
+	w.run(ctx, cancel, token, task, nil)
 	return task, nil
 }
 
@@ -168,7 +211,11 @@ func (w *Worker) nextAttempt() uint64 {
 //
 // Only the entry of this attempt is removed: a task that was queued again
 // while this attempt was ending has an entry of its own by now (Issue #64).
-func (w *Worker) run(ctx context.Context, cancel context.CancelFunc, token uint64, task models.Task) {
+//
+// The reserved waiter is the slot the attempt before this one kept for it:
+// a task that continues a download takes over the slot of the attempt that
+// failed, so that it does not wait behind the whole queue (Issue #68).
+func (w *Worker) run(ctx context.Context, cancel context.CancelFunc, token uint64, task models.Task, reserved *dlWaiter) {
 	go func() {
 		defer func() {
 			cancel()
@@ -178,7 +225,7 @@ func (w *Worker) run(ctx context.Context, cancel context.CancelFunc, token uint6
 			}
 			w.mu.Unlock()
 		}()
-		w.execute(ctx, task, token)
+		w.execute(ctx, task, token, reserved)
 	}()
 }
 
@@ -188,9 +235,13 @@ func (w *Worker) run(ctx context.Context, cancel context.CancelFunc, token uint6
 // The queueing and the booking happen under one lock: the task is never
 // queued without anybody running it, which would leave it waiting for
 // nobody (Issue #64).
-func (w *Worker) queueResume(task models.Task, attempts int) (models.Task, error) {
+//
+// The waiter is the place the next attempt keeps in the queue. It is
+// reserved before the attempt that is ending gives its slot up, so that
+// the task continues at the front of the queue (Issue #68).
+func (w *Worker) queueResume(task models.Task, waiter *dlWaiter) (models.Task, error) {
 	w.mu.Lock()
-	requeued, err := w.store.RequeueForResume(task.ID, attempts)
+	requeued, err := w.store.RequeueForResume(task.ID)
 	if err != nil {
 		w.mu.Unlock()
 		return models.Task{}, err
@@ -200,12 +251,19 @@ func (w *Worker) queueResume(task models.Task, attempts int) (models.Task, error
 	// The attempt that is ending hands the task over to the next one.
 	w.cancels[task.ID] = &dispatch{cancel: cancel, token: token}
 	w.mu.Unlock()
-	w.run(ctx, cancel, token, requeued)
+	w.run(ctx, cancel, token, requeued, waiter)
 	return requeued, nil
 }
 
-func (w *Worker) execute(ctx context.Context, task models.Task, token uint64) {
+func (w *Worker) execute(ctx context.Context, task models.Task, token uint64, reserved *dlWaiter) {
 	var execErr error
+	// gate is the queue of the downloads, set for a download task. The
+	// failure handling needs it to keep the place of the next attempt
+	// (Issue #68).
+	var gate *dlGate
+	// noAutoResume tells the failure handling that this attempt must not
+	// be queued for another one on its own.
+	noAutoResume := false
 	switch task.Type {
 	case "index":
 		// Mark running immediately for index tasks
@@ -218,25 +276,30 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64) {
 		}
 	case "download":
 		// Respect max concurrent downloads — stay queued until slot available
-		maxC := w.store.GetConfig().MaxConcurrent
-		if maxC < 1 {
-			maxC = 1
+		gate = w.downloadGate()
+		// The waiter is the place in the queue. A download that continues
+		// an earlier one goes into the tier in front of the downloads that
+		// fetch a video from the start, so that it is the next one to get a
+		// slot (Issue #68).
+		waiter := reserved
+		if waiter == nil {
+			waiter = gate.reserve(task.Resume)
 		}
-		w.mu.Lock()
-		if w.dlSem == nil {
-			w.dlSem = make(chan struct{}, maxC)
-		} else if cap(w.dlSem) != maxC {
-			w.dlSem = make(chan struct{}, maxC)
-		}
-		sem := w.dlSem
-		w.mu.Unlock()
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		case <-ctx.Done():
-			execErr = fmt.Errorf("cancelled while waiting for download slot")
-		}
-		if execErr == nil {
+		if err := gate.await(ctx, waiter); err != nil {
+			execErr = fmt.Errorf("cancelled while waiting for download slot: %w", err)
+		} else {
+			// The slot is ours until the download is done. It is given up
+			// when this attempt returns, so that the next attempt of a
+			// task that continues on its own can take it over
+			// (Issue #68).
+			released := false
+			release := func() {
+				if !released {
+					released = true
+					gate.release()
+				}
+			}
+			defer release()
 			// A session that YouTube limited must not be talked to again
 			// before it has cooled down (Issue #28).
 			if err := w.rateLimitWait(); err != nil {
@@ -250,10 +313,25 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64) {
 				// task runs from here on. A task that is still waiting
 				// its turn stays queued, so the Tasks view can say
 				// when it will start.
-				if _, err := w.store.MarkTaskRunning(task.ID); err != nil {
+				//
+				// The task that comes back from the store carries the
+				// count of its automatic resumes, which the store
+				// raises when the attempt starts (Issue #68).
+				updated, err := w.store.MarkTaskRunning(task.ID)
+				if err != nil {
+					// The store does not know this task as queued any
+					// more, so the download must not run. The task
+					// must not be queued for a resume either: the
+					// count of its automatic resumes would never go
+					// up, and the task would be queued for ever
+					// (Issue #68).
 					log.Printf("worker: mark running %s: %v", task.ID, err)
+					execErr = err
+					noAutoResume = true
+				} else {
+					task = updated
+					execErr = w.runDownload(ctx, task)
 				}
-				execErr = w.runDownload(ctx, task)
 			}
 		}
 	case "reorganize":
@@ -301,8 +379,9 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64) {
 		}
 		// A download that was cut off mid-transfer keeps what it
 		// fetched. The task goes back into the queue and continues from
-		// there, waiting for its turn like any other download
-		// (Issue #64).
+		// there, at the front of it: a task that continues a download
+		// does not wait behind the tasks that are queued after it
+		// (Issue #64, #68).
 		//
 		// Only the failures that a second attempt can get past are
 		// continued on their own: a video that is gone, a session that
@@ -310,11 +389,22 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64) {
 		// again, and talking to YouTube again is the thing that makes it
 		// worse. The partial files are kept in every case, so a person
 		// can still continue the download by hand.
-		if w.canAutoResume(task, code, bytes) {
+		if !noAutoResume && w.canAutoResume(task, code, bytes) {
 			log.Printf("worker: task %s was cut off after %d bytes; it is queued again to continue from there",
 				task.ID, bytes)
-			if _, err := w.queueResume(task, task.ResumeAttempts+1); err != nil {
+			// The place of the next attempt is reserved before this
+			// attempt gives its slot up, so that the task continues
+			// instead of waiting for the whole queue (Issue #68).
+			var waiter *dlWaiter
+			if gate != nil {
+				waiter = gate.reserveTakeover()
+			}
+			if _, err := w.queueResume(task, waiter); err != nil {
 				log.Printf("worker: could not queue task %s for a resume: %v", task.ID, err)
+				if waiter != nil {
+					// The place is not used: take it out of the queue.
+					gate.discard(waiter)
+				}
 				if err := w.store.FailTask(task.ID, code, execErr.Error()); err != nil {
 					log.Printf("worker: fail task %s: %v", task.ID, err)
 				}

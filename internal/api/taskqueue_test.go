@@ -449,3 +449,91 @@ func TestTheTaskRowOffersAResumeForACutOffDownload(t *testing.T) {
 		t.Fatal("a task with partial files does not offer a resume")
 	}
 }
+
+// TestRetryAllFailedKeepsThePartialDownload: a batch retry must not throw
+// away the bytes a cut off download already fetched. Such a task is queued
+// to continue from them, and it goes to the front of the queue
+// (Issue #64, #68).
+func TestRetryAllFailedKeepsThePartialDownload(t *testing.T) {
+	fakeYTDLP(t)
+
+	app := newTestApp(t)
+	if err := app.store.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 300}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := app.store.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := app.store.AddVideoToCollection(src.ID, "vid1", "One", "https://www.youtube.com/watch?v=vid1", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := app.store.CreateDownloadTask(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.FailTask(task.ID, "network", "cut off"); err != nil {
+		t.Fatal(err)
+	}
+	// The bytes an interrupted transfer left behind.
+	if err := app.store.SetTaskPartialBytes(task.ID, 100); err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/retry-failed", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s, want 200", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Retried int `json:"retried"`
+		Resumed int `json:"resumed"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Resumed != 1 {
+		t.Fatalf("resumed = %d, want 1", resp.Resumed)
+	}
+
+	got, ok := app.store.GetTask(task.ID)
+	if !ok {
+		t.Fatal("the task is gone")
+	}
+	if got.PartialBytes != 100 {
+		t.Fatalf("partial bytes = %d, want 100", got.PartialBytes)
+	}
+	if !got.Resume {
+		t.Fatal("the task was queued without the resume mark")
+	}
+
+	waitForTasksStop(t, app, []models.Task{task})
+}
+
+// TestUpdateConfigAcceptsTheMaxResumeTimes: how often a cut off download
+// continues on its own is a setting, and it is checked like the other
+// numbers (Issue #68).
+func TestUpdateConfigAcceptsTheMaxResumeTimes(t *testing.T) {
+	app := newTestApp(t)
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(`{"maxResumeTimes":5}`))
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	if got := app.store.GetConfig().MaxResumeTimes; got != 5 {
+		t.Fatalf("max resume times = %d, want 5", got)
+	}
+
+	// A value that is out of range is refused.
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/config", strings.NewReader(`{"maxResumeTimes":0}`))
+	w = httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body=%s, want 400", w.Code, w.Body.String())
+	}
+	if got := app.store.GetConfig().MaxResumeTimes; got != 5 {
+		t.Fatalf("max resume times = %d, want the 5 that was saved", got)
+	}
+}

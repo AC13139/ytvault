@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -61,6 +62,12 @@ func NewApp(cfg Config) (*App, error) {
 		return nil, err
 	}
 	w := worker.New(s, cfg.DownloadDir)
+	// The tasks that were waiting for their turn when the app was stopped
+	// are picked up again: their attempts died with the process, and
+	// nothing else would run them (Issue #68).
+	if n := w.DispatchQueuedDownloads(); n > 0 {
+		log.Printf("worker: picked up %d queued download task(s)", n)
+	}
 	sc := scheduler.New(s, w)
 	sc.Start()
 	// A PO token provider is optional: without one, yt-dlp keeps asking
@@ -696,6 +703,7 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		MaxConcurrent           *int    `json:"maxConcurrent"`
 		DefaultRetentionDays    *int    `json:"defaultRetentionDays"`
 		DownloadIntervalSeconds *int    `json:"downloadIntervalSeconds"`
+		MaxResumeTimes          *int    `json:"maxResumeTimes"`
 		Series                  *models.SeriesSettings
 	}
 	if err := json.Unmarshal(raw, &patch); err != nil {
@@ -730,6 +738,14 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfg.DownloadIntervalSeconds = *v
+	}
+	if v := patch.MaxResumeTimes; v != nil {
+		if *v < 1 || *v > store.MaxResumeTimesLimit {
+			writeError(w, http.StatusBadRequest, "invalid_max_resume_times",
+				fmt.Sprintf("maxResumeTimes must be between 1 and %d", store.MaxResumeTimesLimit))
+			return
+		}
+		cfg.MaxResumeTimes = *v
 	}
 	if _, present := fields["series"]; present {
 		cfg.Series = patch.Series // may be nil (explicit null) to disable
@@ -1250,9 +1266,16 @@ func (a *App) handleStopAllRunning(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped})
 }
 
+// handleRetryAllFailed puts every failed task back into the queue.
+//
+// A download that was cut off keeps the bytes it already fetched: it is
+// queued to continue from them, not to fetch the whole video again. The
+// queue hands the next slot to such a task, so it does not wait behind
+// everything that was queued after it (Issue #64, #68).
 func (a *App) handleRetryAllFailed(w http.ResponseWriter, _ *http.Request) {
 	tasks := a.store.ListTasks()
 	retried := 0
+	resumed := 0
 	for _, t := range tasks {
 		if t.Status != models.TaskStatusFailed {
 			continue
@@ -1261,15 +1284,23 @@ func (a *App) handleRetryAllFailed(w http.ResponseWriter, _ *http.Request) {
 		if t.Type == "download" && t.EntityType == "media" {
 			_ = a.store.RetryMediaItem(t.EntityID)
 		}
-		// Requeue the existing failed task and start it
-		if _, err := a.store.RequeueTask(t.ID); err != nil {
+		// A task with bytes on disk continues from them. Requeueing it
+		// the plain way would throw those bytes away and fetch the whole
+		// video again (Issue #64).
+		if a.worker.ResumeAvailable(t) {
+			if _, err := a.store.ResumeTask(t.ID); err != nil {
+				continue
+			}
+			resumed++
+		} else if _, err := a.store.RequeueTask(t.ID); err != nil {
 			continue
 		}
+		// Requeue the existing failed task and start it
 		if _, err := a.worker.StartTask(t.ID); err == nil {
 			retried++
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"retried": retried})
+	writeJSON(w, http.StatusOK, map[string]any{"retried": retried, "resumed": resumed})
 }
 
 func (a *App) handleRetryTask(w http.ResponseWriter, r *http.Request) {

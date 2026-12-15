@@ -477,3 +477,125 @@ func TestResumeTaskQueuesTheTaskForAContinuation(t *testing.T) {
 		t.Fatalf("a retry kept the resume mark: %+v", retried)
 	}
 }
+
+// TestTheAutomaticResumeCountsItsAttemptWhenItStarts: the count of the
+// automatic resumes goes up when the attempt starts, not when the task is
+// queued, so that a restart in between does not spend one (Issue #68).
+func TestTheAutomaticResumeCountsItsAttemptWhenItStarts(t *testing.T) {
+	s := newTestStore(t)
+	src, _ := createTestSource(t, s, "https://www.youtube.com/watch?v=abc123")
+	items, err := s.CreateMediaItems([]models.MediaItem{{
+		SourceID: src.ID,
+		VideoID:  "abc123",
+		Title:    "One",
+		URL:      "https://www.youtube.com/watch?v=abc123",
+		Status:   models.MediaItemStatusPending,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateDownloadTask(items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FailTask(task.ID, "network", "cut off"); err != nil {
+		t.Fatal(err)
+	}
+
+	queued, err := s.RequeueForResume(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !queued.AutoResume {
+		t.Fatal("the task was queued without the automatic resume mark")
+	}
+	if queued.ResumeAttempts != 1 {
+		t.Fatalf("resume attempts = %d, want 1", queued.ResumeAttempts)
+	}
+
+	running, err := s.MarkTaskRunning(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if running.ResumeAttempts != 2 {
+		t.Fatalf("resume attempts = %d, want 2", running.ResumeAttempts)
+	}
+	if running.AutoResume {
+		t.Fatal("the automatic resume mark was not cleared")
+	}
+}
+
+// TestAManualResumeIsNotLimitedByMaxResumeTimes: a person may continue a
+// download by hand as often as they like. The count of the automatic
+// resumes is kept, so the task does not go on continuing itself
+// (Issue #68).
+func TestAManualResumeIsNotLimitedByMaxResumeTimes(t *testing.T) {
+	s := newTestStore(t)
+	src, _ := createTestSource(t, s, "https://www.youtube.com/watch?v=abc123")
+	items, err := s.CreateMediaItems([]models.MediaItem{{
+		SourceID: src.ID,
+		VideoID:  "abc123",
+		Title:    "One",
+		URL:      "https://www.youtube.com/watch?v=abc123",
+		Status:   models.MediaItemStatusPending,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateDownloadTask(items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The task used up its automatic resumes.
+	if err := s.FailTask(task.ID, "network", "cut off"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RequeueForResume(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkTaskRunning(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FailTask(task.ID, "network", "cut off again"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A person continues the download by hand: it is queued, whatever the
+	// count says.
+	resumed, err := s.ResumeTask(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != models.TaskStatusQueued {
+		t.Fatalf("status = %s, want queued", resumed.Status)
+	}
+	if resumed.AutoResume {
+		t.Fatal("the manual resume was marked as an automatic one")
+	}
+	if resumed.ResumeAttempts != 2 {
+		t.Fatalf("resume attempts = %d, want 2", resumed.ResumeAttempts)
+	}
+}
+
+// TestTheMaxResumeTimesSetting: the number of automatic resumes is a
+// setting, and a config without it keeps the number the app used before
+// the setting existed (Issue #68).
+func TestTheMaxResumeTimesSetting(t *testing.T) {
+	s := newTestStore(t)
+	if got := s.GetConfig().MaxResumeTimes; got != DefaultMaxResumeTimes {
+		t.Fatalf("max resume times = %d, want %d", got, DefaultMaxResumeTimes)
+	}
+	if err := s.UpdateConfig(models.Config{MaxConcurrent: 1, MaxResumeTimes: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.GetConfig().MaxResumeTimes; got != 5 {
+		t.Fatalf("max resume times = %d, want 5", got)
+	}
+	// A value that is out of range is clamped.
+	if err := s.UpdateConfig(models.Config{MaxConcurrent: 1, MaxResumeTimes: MaxResumeTimesLimit + 5}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.GetConfig().MaxResumeTimes; got != MaxResumeTimesLimit {
+		t.Fatalf("max resume times = %d, want %d", got, MaxResumeTimesLimit)
+	}
+}
