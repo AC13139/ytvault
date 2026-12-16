@@ -61,13 +61,16 @@ func NewApp(cfg Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := worker.New(s, cfg.DownloadDir)
+	w := worker.New(s, cfg.DownloadDir, worker.WithCookiesPath(cfg.CookiesPath))
 	// The tasks that were waiting for their turn when the app was stopped
 	// are picked up again: their attempts died with the process, and
 	// nothing else would run them (Issue #68).
 	if n := w.DispatchQueuedDownloads(); n > 0 {
 		log.Printf("worker: picked up %d queued download task(s)", n)
 	}
+	// The worker keeps an eye on the session: it checks the cookies while
+	// the queue is idle, and it lifts a pause that is over (Issue #75, #76).
+	w.StartWatcher()
 	sc := scheduler.New(s, w)
 	sc.Start()
 	// A PO token provider is optional: without one, yt-dlp keeps asking
@@ -88,6 +91,7 @@ func NewApp(cfg Config) (*App, error) {
 // Close stops background goroutines. Call on server shutdown.
 func (a *App) Close() {
 	a.scheduler.Stop()
+	a.worker.Stop()
 }
 
 func (a *App) Routes() http.Handler {
@@ -501,7 +505,15 @@ type taskQueueStatus struct {
 	NextStartAt        string `json:"nextStartAt,omitempty"`
 	NextStartInSeconds int    `json:"nextStartInSeconds,omitempty"`
 	RateLimitedUntil   string `json:"rateLimitedUntil,omitempty"`
-	IntervalSeconds    int    `json:"intervalSeconds"`
+	// PauseReason says why the queue is paused: the session was limited,
+	// refused as a bot, or the account cookies are no longer valid
+	// (Issue #75, #76).
+	PauseReason string `json:"pauseReason,omitempty"`
+	// PausedUntil is when the queue looks at the session again.
+	PausedUntil string `json:"pausedUntil,omitempty"`
+	// PauseInSeconds is how long the pause lasts.
+	PauseInSeconds  int `json:"pauseInSeconds,omitempty"`
+	IntervalSeconds int `json:"intervalSeconds"`
 }
 
 // handleTaskQueueStatus reports the state of the download queue: how many
@@ -541,6 +553,16 @@ func (a *App) handleTaskQueueStatus(w http.ResponseWriter, _ *http.Request) {
 	// instead of promising a start that cannot happen.
 	if until, paused := a.worker.RateLimitUntil(); paused {
 		status.RateLimitedUntil = until.UTC().Format(time.RFC3339)
+	}
+	// A session that cannot be talked to right now is paused as well, and
+	// the reason is told: cookies that are invalid and a bot check are
+	// two different things to fix (Issue #75, #76).
+	if pause, paused := a.worker.Pause(); paused {
+		status.PauseReason = string(pause.Reason)
+		if !pause.Until.IsZero() {
+			status.PausedUntil = pause.Until.UTC().Format(time.RFC3339)
+			status.PauseInSeconds = int(time.Until(pause.Until).Seconds())
+		}
 	}
 	writeJSON(w, http.StatusOK, status)
 }
@@ -704,6 +726,7 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		DefaultRetentionDays    *int    `json:"defaultRetentionDays"`
 		DownloadIntervalSeconds *int    `json:"downloadIntervalSeconds"`
 		MaxResumeTimes          *int    `json:"maxResumeTimes"`
+		MaxBotCheckRetries      *int    `json:"maxBotCheckRetries"`
 		Series                  *models.SeriesSettings
 	}
 	if err := json.Unmarshal(raw, &patch); err != nil {
@@ -746,6 +769,14 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfg.MaxResumeTimes = *v
+	}
+	if v := patch.MaxBotCheckRetries; v != nil {
+		if *v < 1 || *v > store.MaxBotCheckRetriesLimit {
+			writeError(w, http.StatusBadRequest, "invalid_max_bot_check_retries",
+				fmt.Sprintf("maxBotCheckRetries must be between 1 and %d", store.MaxBotCheckRetriesLimit))
+			return
+		}
+		cfg.MaxBotCheckRetries = *v
 	}
 	if _, present := fields["series"]; present {
 		cfg.Series = patch.Series // may be nil (explicit null) to disable
@@ -1413,12 +1444,22 @@ func (a *App) handleCookiesStatus(w http.ResponseWriter, _ *http.Request) {
 
 	// Return cached validation if fresh (5 min and same mtime)
 	a.cookiesMu.Lock()
-	if a.cookiesValid != nil && time.Since(a.cookiesValidAt) < 5*time.Minute && a.cookiesValidMtime == modTime {
+	cached := a.cookiesValid != nil && time.Since(a.cookiesValidAt) < 5*time.Minute && a.cookiesValidMtime == modTime
+	if cached {
 		resp["valid"] = *a.cookiesValid
 		resp["validationMessage"] = a.cookiesValidMsg
 		resp["validatedAt"] = a.cookiesValidAt.UTC()
 	}
 	a.cookiesMu.Unlock()
+
+	// The worker checks the cookies on its own, and it finds out earlier
+	// than a person clicking the button does (Issue #75).
+	if !cached {
+		if valid, known, message := a.worker.CookieStatus(); known {
+			resp["valid"] = valid
+			resp["validationMessage"] = message
+		}
+	}
 
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -1497,6 +1538,10 @@ func (a *App) handleCookiesUpload(w http.ResponseWriter, r *http.Request) {
 	a.cookiesMu.Lock()
 	a.cookiesValid = nil
 	a.cookiesMu.Unlock()
+
+	// New cookies may be good ones: the queue is waiting for exactly
+	// this, so it looks at them right away (Issue #75).
+	a.worker.CookiesChanged()
 
 	resp := map[string]any{
 		"message": "Cookies saved",

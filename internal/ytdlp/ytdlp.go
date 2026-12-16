@@ -46,6 +46,15 @@ func cookiesCopy() (string, func(), error) {
 	if src == "" {
 		return "", func() {}, nil
 	}
+	return copyCookieFile(src)
+}
+
+// copyCookieFile copies the cookie file at src into a scratch directory and
+// returns the path of the copy, with a function that removes it.
+//
+// The copy is what yt-dlp works on, so that a run it refuses cannot write a
+// visitor jar over the login session the user exported (Issue #75).
+func copyCookieFile(src string) (string, func(), error) {
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return "", func() {}, err
@@ -61,6 +70,20 @@ func cookiesCopy() (string, func(), error) {
 		return "", func() {}, err
 	}
 	return dst, cleanup, nil
+}
+
+// withoutCookies returns the arguments without the --cookies pair, so that
+// a caller can hand yt-dlp the file it wants it to work on.
+func withoutCookies(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--cookies" && i+1 < len(args) {
+			i++
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return out
 }
 
 // withCookieCopy replaces the --cookies argument in args with a scratch
@@ -768,29 +791,58 @@ func printedPath(out string) (string, error) {
 // authenticated YouTube access. It attempts to fetch the user's watch history,
 // which requires valid authentication. Returns nil if valid, an error otherwise.
 func ValidateCookies(cookiesFile string) error {
+	_, _, err := validateCookies(cookiesFile)
+	return err
+}
+
+// CheckCookies reports whether the cookies file still authenticates, and
+// what yt-dlp said about them (Issue #75).
+//
+// The output matters as much as the exit code: yt-dlp says that the
+// account cookies are no longer valid in a warning, and it may go on to
+// fetch the page as a guest.
+func CheckCookies(cookiesFile string) (valid bool, output string) {
+	ok, out, err := validateCookies(cookiesFile)
+	if err != nil {
+		return false, out
+	}
+	return ok, out
+}
+
+// validateCookies runs the check and returns whether it worked, what
+// yt-dlp said, and the failure when there was one.
+func validateCookies(cookiesFile string) (bool, string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	args := append(baseArgs(),
-		"--cookies", cookiesFile,
+	// The check works on a copy of the cookie file. yt-dlp writes its jar
+	// back to the file it is given, and a run that YouTube refuses saves a
+	// visitor jar — which would destroy the login session the user
+	// exported (Issue #75).
+	scratch, cleanupCopy, err := copyCookieFile(cookiesFile)
+	if err != nil {
+		return false, "", fmt.Errorf("cannot copy the cookie file: %w", err)
+	}
+	defer cleanupCopy()
+
+	args := append(withoutCookies(baseArgs()),
+		"--cookies", scratch,
 		"--skip-download",
 		"--flat-playlist",
 		"-J",
 		"--playlist-items", "1",
 		"https://www.youtube.com/feed/history",
 	)
-	// The validation runs against the file the user uploaded, and yt-dlp
-	// would write its jar back over it. A validation that fails because of
-	// a bot check must not cost the user their login session.
 	cmd, cleanup := ytdlpCmd(ctx, args)
 	defer cleanup()
 	out, err := cmd.CombinedOutput()
+	text := string(out)
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
+		msg := strings.TrimSpace(text)
 		if msg == "" {
-			return fmt.Errorf("yt-dlp validation failed: %w", err)
+			return false, text, fmt.Errorf("yt-dlp validation failed: %w", err)
 		}
-		return fmt.Errorf("%s", msg)
+		return false, text, fmt.Errorf("%s", msg)
 	}
-	return nil
+	return true, text, nil
 }

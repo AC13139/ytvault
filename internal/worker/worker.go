@@ -53,6 +53,36 @@ type Worker struct {
 	// when YouTube limits the session, and lengthened when it happens again.
 	rateLimitUntil   time.Time
 	rateLimitStrikes int
+	// botCheckUntil is when YouTube may be talked to again after it
+	// refused the session as a bot, and botCheckStrikes how often that
+	// happened (Issue #76).
+	botCheckUntil   time.Time
+	botCheckStrikes int
+	// cookieUntil is when the queue looks at the account cookies again
+	// after they turned out to be invalid, and cookiePauseSince is when
+	// the queue started waiting for them (Issue #75).
+	cookieUntil      time.Time
+	cookieStrikes    int
+	cookiePauseSince time.Time
+	// cookiesPath is the file the account cookies are in. Without it the
+	// queue cannot check them (Issue #75).
+	cookiesPath string
+	// lastCookieCheck is when the cookies were checked the last time.
+	lastCookieCheck time.Time
+	// cookieCheckKnown tells whether the cookies were checked at all,
+	// and cookieCheckValid what the check found (Issue #75).
+	cookieCheckKnown bool
+	cookieCheckValid bool
+	cookieCheckMsg   string
+	// checkRunning tells whether a check of the cookies is running, and
+	// checkPending whether another one is wanted (Issue #75).
+	checkRunning bool
+	checkPending bool
+	// watcherRunning tells whether the watcher that keeps an eye on the
+	// session is running, and watcherStop is what ends it.
+	watcherRunning bool
+	watcherStopped bool
+	watcherStop    chan struct{}
 }
 
 // dispatch is one attempt at a task: the cancel of its context and the
@@ -63,17 +93,31 @@ type dispatch struct {
 	token  uint64
 }
 
+// Option configures a Worker at construction time.
+type Option func(*Worker)
+
+// WithCookiesPath tells the worker where the account cookies are, so that
+// it can check them before a download is refused because of them
+// (Issue #75).
+func WithCookiesPath(path string) Option {
+	return func(w *Worker) { w.cookiesPath = path }
+}
+
 // New creates a Worker. downloadDir is where video files are saved.
-func New(s *store.Store, downloadDir string) *Worker {
+func New(s *store.Store, downloadDir string, opts ...Option) *Worker {
 	// srcLocks must exist before the first lockSource call: writing into a
 	// nil map panics, and that took the process down on the first series
 	// download (Issue #21).
-	return &Worker{
+	w := &Worker{
 		store:       s,
 		downloadDir: downloadDir,
 		cancels:     make(map[string]*dispatch),
 		srcLocks:    make(map[string]*sync.Mutex),
 	}
+	for _, opt := range opts {
+		opt(w)
+	}
+	return w
 }
 
 // DispatchQueuedDownloads hands the queued download tasks to the worker.
@@ -264,6 +308,10 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64, re
 	// noAutoResume tells the failure handling that this attempt must not
 	// be queued for another one on its own.
 	noAutoResume := false
+	// deferred tells the failure handling that the task waits in the
+	// queue for a session that has cooled down, instead of having run
+	// (Issue #75, #76).
+	deferred := false
 	switch task.Type {
 	case "index":
 		// Mark running immediately for index tasks
@@ -300,9 +348,13 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64, re
 				}
 			}
 			defer release()
-			// A session that YouTube limited must not be talked to again
-			// before it has cooled down (Issue #28).
-			if err := w.rateLimitWait(); err != nil {
+			// A session that cannot be talked to right now must not be
+			// asked: the task waits in the queue instead of failing
+			// (Issue #75, #76).
+			if reason, until, paused := w.QueuePause(); paused {
+				w.deferForPause(task, reason, until)
+				deferred = true
+			} else if err := w.rateLimitWait(); err != nil {
 				execErr = err
 			} else if err := w.waitDownloadPause(ctx); err != nil {
 				// Pause between two downloads, so the requests of a
@@ -351,6 +403,13 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64, re
 	// changes, so a retry that arrives right now can dispatch it again.
 	w.releaseTask(task.ID, token)
 
+	if deferred {
+		// The task waits in the queue for a session that has cooled
+		// down. It was not tried, so there is nothing to report
+		// (Issue #75, #76).
+		return
+	}
+
 	if execErr != nil {
 		code := failureCode(execErr)
 		if ctx.Err() != nil {
@@ -376,6 +435,28 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64, re
 		bytes := w.partialBytes(task)
 		if err := w.store.SetTaskPartialBytes(task.ID, bytes); err != nil {
 			log.Printf("worker: could not record the partial download of task %s: %v", task.ID, err)
+		}
+		// A failure that clears by itself is waited out instead of being
+		// given up on: the queue pauses, and the task is tried again
+		// when the session has cooled down (Issue #75, #76).
+		if reason, ok := deferrableFailure(code); ok {
+			until := w.noteFailure(reason)
+			if w.canDefer(task) {
+				message := deferMessage(reason, until, task.DeferAttempts+1, w.maxDeferAttempts())
+				var retryAt *time.Time
+				if reason != PauseCookieInvalid {
+					// The cookies are waited for as long as they
+					// stay invalid, and only a person can end
+					// that wait (Issue #75).
+					moment := until
+					retryAt = &moment
+				}
+				w.deferTask(task, reason, message, retryAt, true)
+				return
+			}
+			// The task has used up its postponements: it fails for
+			// good, but the queue still stays away from the session
+			// that refused it.
 		}
 		// A download that was cut off mid-transfer keeps what it
 		// fetched. The task goes back into the queue and continues from
@@ -626,6 +707,9 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	if fi, err := os.Stat(filePath); err == nil {
 		fileSize = fi.Size()
 	}
+	// A download that goes through says the session works again: the
+	// strikes of the pauses it caused are cleared (Issue #76).
+	w.noteDownloadSucceeded()
 	return w.store.UpdateMediaItemStatus(item.ID, models.MediaItemStatusDone, filePath, "", fileSize)
 }
 
@@ -690,6 +774,8 @@ func failureCode(err error) string {
 			return "network"
 		case ytdlp.KindFormatUnavailable:
 			return "format_unavailable"
+		case ytdlp.KindCookieInvalid:
+			return "cookie_invalid"
 		}
 	}
 	return "execution_failed"

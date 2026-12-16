@@ -230,6 +230,39 @@ func TestClassifyIgnoresTheWarnings(t *testing.T) {
 	}
 }
 
+// TestClassifyNamesTheStaleCookies: the account cookies the browser
+// rotated are the reason behind most bot checks, and the warning that says
+// so is the only thing that tells them apart (Issue #75).
+func TestClassifyNamesTheStaleCookies(t *testing.T) {
+	stderr := "WARNING: [youtube] The provided YouTube account cookies are no longer valid.\n" +
+		"ERROR: [youtube] dq: Sign in to confirm you're not a bot."
+	if got := Classify(stderr); got != KindCookieInvalid {
+		t.Fatalf("Classify = %q, want %q", got, KindCookieInvalid)
+	}
+}
+
+// TestClassifyKeepsTheOwnReasonOfTheFailure: a video that is gone is gone
+// whatever the cookies say (Issue #75).
+func TestClassifyKeepsTheOwnReasonOfTheFailure(t *testing.T) {
+	stderr := "WARNING: [youtube] The provided YouTube account cookies are no longer valid.\n" +
+		"ERROR: [youtube] dq: Video unavailable. This video is private."
+	if got := Classify(stderr); got != KindUnavail {
+		t.Fatalf("Classify = %q, want %q", got, KindUnavail)
+	}
+}
+
+// TestCookieInvalidReadsTheWarning: the warning is what says that the
+// cookies are stale, warnings included (Issue #75).
+func TestCookieInvalidReadsTheWarning(t *testing.T) {
+	stderr := "WARNING: [youtube] The provided YouTube account cookies are no longer valid."
+	if !CookieInvalid(stderr) {
+		t.Fatal("the warning about the stale cookies was not seen")
+	}
+	if CookieInvalid("ERROR: the video is private") {
+		t.Fatal("a failure without the warning was read as stale cookies")
+	}
+}
+
 // TestTruncateStderrKeepsTheEnd: the reason a download failed is in the
 // last lines of its output, and the beginning is the progress of the
 // transfer that came before it (Issue #64).

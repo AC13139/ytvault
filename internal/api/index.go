@@ -334,10 +334,15 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	// while they wait for their turn, so they can be stopped but not
 	// started again.
 	dispatched := a.worker.DispatchedTasks()
-	// A session that YouTube limited is paused until the cooldown ends.
+	// A session that cannot be talked to right now is paused until it has
+	// cooled down, and the reason is told (Issue #75, #76).
 	var pausedUntilUnix int64
-	if until, paused := a.worker.RateLimitUntil(); paused {
-		pausedUntilUnix = until.Unix()
+	pauseReason := ""
+	if pause, paused := a.worker.Pause(); paused {
+		pauseReason = string(pause.Reason)
+		if !pause.Until.IsZero() {
+			pausedUntilUnix = pause.Until.Unix()
+		}
 	}
 
 	schedBySource := map[string]models.Schedule{}
@@ -665,7 +670,7 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			// The code says what kind of failure it was, so the hint does
 			// not have to be dug out of the message (Issue #6).
 			switch t.ErrorCode {
-			case "bot_check", "auth_required":
+			case "bot_check", "auth_required", "cookie_invalid":
 				statusCell += ` <a href="#cookies" onclick="showTab('cookies')" style="color:#60a5fa;font-size:11px">→ Cookies</a>`
 			case "age_gate":
 				statusCell += ` <span class="src-meta" style="font-size:11px" title="Verify your age at myaccount.google.com/birthday, then re-export cookies">age-restricted</span>`
@@ -674,6 +679,26 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			case "unavailable":
 				statusCell += ` <span class="src-meta" style="font-size:11px" title="The video is gone: private, deleted or members-only. There is nothing to retry.">unavailable</span>`
 			}
+		}
+		// A task that waits for a session that has cooled down is not
+		// failed: it is queued, and it says when it is tried again
+		// (Issue #75, #76).
+		if t.Status == models.TaskStatusQueued && t.DeferReason != "" {
+			short := "等待队列恢复"
+			switch t.DeferReason {
+			case "cookie_invalid":
+				// Only a new export of the cookies ends this wait.
+				short = "等待 cookies"
+			default:
+				if t.RetryAfter != nil {
+					short = fmt.Sprintf("将在 %s 重试", t.RetryAfter.UTC().Format("15:04"))
+				}
+			}
+			statusCell += fmt.Sprintf(
+				` <span class="src-meta" style="font-size:11px;color:var(--text-secondary)" title="%s">%s</span>`,
+				html.EscapeString(t.ErrorMessage),
+				html.EscapeString(short),
+			)
 		}
 		createdAt := t.CreatedAt.UTC().Format("2006-01-02 15:04")
 		// The updated column is the moment the status last changed. A task
@@ -1334,7 +1359,7 @@ tr[data-status="queued"] td{opacity:0.6}
   <h1 class="page-title">Tasks</h1>
   <div class="activity-river" id="activity-river" aria-label="System activity"><span class="sr-only" id="activity-label">No active tasks</span></div>
   <div class="card">
-    <div class="card-header"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="card-title" id="task-card-title">Tasks (%d)</span><span id="task-queue-note" class="src-meta" data-next-start="%d" data-queued="%d" data-running="%d" data-paused-until="%d"></span></div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="task-status-filter" onchange="filterTaskStatus(this.value)" style="font-size:12px;padding:3px 6px;width:auto"><option value="">All</option><option value="queued">Queued</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option></select> <span class="filter-group"><span class="src-meta">Sort:</span><select id="task-sort" onchange="sortTasks(this.value)" title="Order the task list" aria-label="Sort tasks" style="font-size:12px;padding:3px 6px;width:auto"><option value="created-desc">Created (newest)</option><option value="created-asc">Created (oldest)</option><option value="updated-desc">Updated (newest)</option><option value="updated-asc">Updated (oldest)</option><option value="title-asc">Title (A-Z)</option><option value="title-desc">Title (Z-A)</option></select></span> <button class="btn-sm btn-orange" title="Cancel all running tasks" onclick="withLoading(this,stopRunningTasks)">Stop running</button><button class="btn-sm btn-blue" title="Retry all failed download tasks" onclick="withLoading(this,retryAllFailed)">Retry failed</button><button class="btn-sm btn-gray" title="Remove all succeeded and failed tasks" onclick="withLoading(this,clearCompletedTasks)">Clear completed</button></div></div>
+    <div class="card-header"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="card-title" id="task-card-title">Tasks (%d)</span><span id="task-queue-note" class="src-meta" data-next-start="%d" data-queued="%d" data-running="%d" data-paused-until="%d" data-pause-reason="%s"></span></div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="task-status-filter" onchange="filterTaskStatus(this.value)" style="font-size:12px;padding:3px 6px;width:auto"><option value="">All</option><option value="queued">Queued</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option></select> <span class="filter-group"><span class="src-meta">Sort:</span><select id="task-sort" onchange="sortTasks(this.value)" title="Order the task list" aria-label="Sort tasks" style="font-size:12px;padding:3px 6px;width:auto"><option value="created-desc">Created (newest)</option><option value="created-asc">Created (oldest)</option><option value="updated-desc">Updated (newest)</option><option value="updated-asc">Updated (oldest)</option><option value="title-asc">Title (A-Z)</option><option value="title-desc">Title (Z-A)</option></select></span> <button class="btn-sm btn-orange" title="Cancel all running tasks" onclick="withLoading(this,stopRunningTasks)">Stop running</button><button class="btn-sm btn-blue" title="Retry all failed download tasks" onclick="withLoading(this,retryAllFailed)">Retry failed</button><button class="btn-sm btn-gray" title="Remove all succeeded and failed tasks" onclick="withLoading(this,clearCompletedTasks)">Clear completed</button></div></div>
     <div class="table-wrap"><table>
       <thead><tr><th>Type</th><th>Entity</th><th>Status</th><th>Created</th><th>Updated</th><th></th></tr></thead>
       <tbody id="tasks-tbody">%s</tbody>
@@ -1520,6 +1545,17 @@ tr[data-status="queued"] td{opacity:0.6}
       </select>
     </div>
     <p class="src-meta" style="margin:0 0 10px 0">How often a download that was cut off continues on its own before it is given up. A task that continues goes to the front of the queue, so it does not wait behind everything that was queued after it — and it holds the download slot while it does.</p>
+    <div class="form-row">
+      <label>Max bot-check retries</label>
+      <select id="cfg-maxbotcheck">
+        <option value="1">1</option>
+        <option value="2">2</option>
+        <option value="3">3</option>
+        <option value="5">5</option>
+        <option value="10">10</option>
+      </select>
+    </div>
+    <p class="src-meta" style="margin:0 0 10px 0">How often a task that YouTube refused as a bot is put back into the queue after the session has cooled down. The block lasts a few minutes and the video often goes through after it — but a session that is refused over and over gets worse, so the task is given up after this many tries.</p>
     <div class="form-row">
       <label>Default retention</label>
       <select id="cfg-retention">
@@ -2128,11 +2164,22 @@ function renderTaskQueue(){
   const running=+(note.dataset.running||0);
   const target=+(note.dataset.nextStart||0);
   const paused=+(note.dataset.pausedUntil||0);
+  const reason=note.dataset.pauseReason||'';
   const now=Math.floor(Date.now()/1000);
   if(paused>now){
-    // YouTube limited the session: nothing is downloaded until it cools
-    // down, so the queue says that instead of promising a start.
-    note.textContent=' - YouTube limited this session, the queue is paused for '+fmtCountdown(paused-now);
+    // The session cannot be talked to right now: nothing is downloaded
+    // until it cools down, so the queue says that instead of promising a
+    // start. The reason differs: a limit clears by itself, invalid
+    // cookies need a new export.
+    if(reason==='cookie_invalid'){
+      note.textContent=' - the account cookies are no longer valid, the queue waits for a new export';
+    }else if(reason==='bot_check'){
+      note.textContent=' - YouTube refused this session as a bot, the queue is paused for '+fmtCountdown(paused-now);
+    }else{
+      note.textContent=' - YouTube limited this session, the queue is paused for '+fmtCountdown(paused-now);
+    }
+  }else if(reason==='cookie_invalid'){
+    note.textContent=' - the account cookies are no longer valid, the queue waits for a new export';
   }else if(queued>0&&running===0&&target>0){
     const left=target-now;
     note.textContent=left>0?' - next queued task will start in '+fmtCountdown(left):' - next queued task is starting now';
@@ -2152,6 +2199,10 @@ async function refreshTaskQueue(){
       note.dataset.running=d.runningDownloads||0;
       note.dataset.nextStart=d.nextStartAt?Math.floor(new Date(d.nextStartAt).getTime()/1000):0;
       note.dataset.pausedUntil=d.rateLimitedUntil?Math.floor(new Date(d.rateLimitedUntil).getTime()/1000):0;
+      note.dataset.pauseReason=d.pauseReason||'';
+      if(d.pausedUntil){
+        note.dataset.pausedUntil=Math.floor(new Date(d.pausedUntil).getTime()/1000);
+      }
     }
     renderTaskQueue();
   }catch(e){}
@@ -2433,6 +2484,7 @@ async function loadConfig(){
     setSelect('cfg-concurrent',String(c.maxConcurrent||1));
     setSelect('cfg-interval',String(c.downloadIntervalSeconds||5));
     setSelect('cfg-maxresume',String(c.maxResumeTimes||3));
+    setSelect('cfg-maxbotcheck',String(c.maxBotCheckRetries||3));
     setSelect('cfg-retention',String(c.defaultRetentionDays||0));
     document.getElementById('cfg-pl-folder').checked=c.playlistFolderOverride!==false;
     document.getElementById('cfg-pl-file').checked=c.playlistFileOverride!==false;
@@ -2468,6 +2520,7 @@ async function saveConfig(){
     maxConcurrent:parseInt(document.getElementById('cfg-concurrent').value)||1,
     downloadIntervalSeconds:parseInt(document.getElementById('cfg-interval').value)||5,
     maxResumeTimes:parseInt(document.getElementById('cfg-maxresume').value)||3,
+    maxBotCheckRetries:parseInt(document.getElementById('cfg-maxbotcheck').value)||3,
     defaultRetentionDays:parseInt(document.getElementById('cfg-retention').value)||0,
     series:seriesConfigBody()
   };
@@ -2615,7 +2668,7 @@ window.onbeforeunload=function(){sessionStorage.setItem('scrollY',window.scrollY
 		collectionOpts.String(),                    // collection dropdown options
 		len(sources), strings.Join(sourceRows, ""), // sources tab: title, rows
 		len(allMedia), mediaFilterOptions, strings.Join(mediaRows, ""), // media tab
-		len(tasks), nextStartUnix, queuedDownloads, runningDownloads, pausedUntilUnix, strings.Join(taskRows, ""), // tasks tab
+		len(tasks), nextStartUnix, queuedDownloads, runningDownloads, pausedUntilUnix, html.EscapeString(pauseReason), strings.Join(taskRows, ""), // tasks tab
 		len(schedules), strings.Join(schedRows, ""), // schedules tab
 		ckLoginWarning,                                // cookies tab: login warning banner
 		ckStatusBadge, ckPathDisplay, ckSize, ckMtime, // cookies tab: status, path, size, mtime
