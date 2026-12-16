@@ -184,7 +184,10 @@ func TestTaskQueueCountdownShowsWhileTheQueueWaits(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
 			t.Fatal(err)
 		}
-		if status.NextStartAt != "" && status.QueuedDownloads > 0 && status.RunningDownloads == 0 {
+		// The wait ends when exactly one download waits for its turn:
+		// the moment before the first one starts, both of them are still
+		// queued, and that is not the state the page is checked in.
+		if status.NextStartAt != "" && status.QueuedDownloads == 1 && status.RunningDownloads == 0 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
