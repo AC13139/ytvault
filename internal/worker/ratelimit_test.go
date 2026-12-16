@@ -142,3 +142,252 @@ func TestRateLimitCooldownGrows(t *testing.T) {
 		t.Fatalf("the pause did not grow: %s then %s", first, second)
 	}
 }
+
+// fakeRefusedYTDLP puts a yt-dlp at the front of PATH that always fails the
+// way a refused session does, and records how often it was called.
+//
+// The cookies are stale in the runs that say so: the browser rotated them,
+// and yt-dlp says so in a warning (Issue #75).
+func fakeRefusedYTDLP(t *testing.T, staleCookies bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\n" +
+		"printf 'CALL\\n' >> \"$FAKE_YTDLP_CALLS\"\n"
+	if staleCookies {
+		script += "echo \"WARNING: [youtube] The provided YouTube account cookies are no longer valid.\" >&2\n"
+	}
+	script += "echo \"ERROR: [youtube] dq: Sign in to confirm you're not a bot.\" >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_YTDLP_CALLS", callsFile)
+	return callsFile
+}
+
+// queuedDownload adds a video to a collection and returns its queued
+// download task.
+func queuedDownload(t *testing.T, s *store.Store, videoID string) models.Task {
+	t.Helper()
+	src, err := s.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AddVideoToCollection(src.ID, videoID, "Video "+videoID,
+		"https://www.youtube.com/watch?v="+videoID, "Chan", 60, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task == nil {
+		t.Fatal("no task was created")
+	}
+	return *task
+}
+
+// TestBotCheckPostponesTheTask: a session that YouTube refuses as a bot
+// clears by itself. The task waits in the queue instead of being given up
+// on, and the next download does not talk to YouTube at all (Issue #76).
+func TestBotCheckPostponesTheTask(t *testing.T) {
+	callsFile := fakeRefusedYTDLP(t, false)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+
+	got, ok := s.GetTask(task.ID)
+	if !ok {
+		t.Fatal("the task is gone")
+	}
+	if got.Status != models.TaskStatusQueued {
+		t.Fatalf("the task is %s, want it to wait in the queue", got.Status)
+	}
+	if got.ErrorCode != "bot_check" {
+		t.Fatalf("the error code is %q, want %q", got.ErrorCode, "bot_check")
+	}
+	if got.DeferReason != "bot_check" {
+		t.Fatalf("the defer reason is %q, want %q", got.DeferReason, "bot_check")
+	}
+	if got.DeferAttempts != 1 {
+		t.Fatalf("the task was postponed %d times, want 1", got.DeferAttempts)
+	}
+	if got.RetryAfter == nil || !got.RetryAfter.After(time.Now()) {
+		t.Fatalf("the task has no moment to be tried again: %v", got.RetryAfter)
+	}
+
+	// The queue is paused, and it says why.
+	reason, until, paused := w.QueuePause()
+	if !paused || reason != PauseBotCheck {
+		t.Fatalf("the queue is not paused for a bot check: %q", reason)
+	}
+	if !until.After(time.Now()) {
+		t.Fatalf("the pause is already over: %s", until)
+	}
+
+	// The second download does not reach YouTube: the queue is paused.
+	second := queuedDownload(t, s, "vid2")
+	w.execute(context.Background(), second, 2, nil)
+	if calls := ytDLPCalls(t, callsFile); calls != 1 {
+		t.Fatalf("yt-dlp was called %d times, want 1: the queue kept talking to a refused session", calls)
+	}
+	got, _ = s.GetTask(second.ID)
+	if got.Status != models.TaskStatusQueued || got.DeferReason != "bot_check" {
+		t.Fatalf("the second task is %s (%q), want it to wait in the queue", got.Status, got.DeferReason)
+	}
+	// A task that waits for the queue does not spend a postponement of
+	// its own: it was not even tried.
+	if got.DeferAttempts != 0 {
+		t.Fatalf("the second task spent %d postponements, want 0", got.DeferAttempts)
+	}
+}
+
+// TestBotCheckGivesUpAfterTheLimit: a session that is refused over and over
+// must not keep the task talking to YouTube for ever (Issue #76).
+func TestBotCheckGivesUpAfterTheLimit(t *testing.T) {
+	fakeRefusedYTDLP(t, false)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	defer w.Stop()
+
+	// The gap between two downloads is kept short, so that the attempts
+	// of this test do not take half a minute.
+	cfg := s.GetConfig()
+	cfg.DownloadIntervalSeconds = 1
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	task := queuedDownload(t, s, "vid1")
+	limit := w.maxDeferAttempts()
+	for i := 1; i <= limit; i++ {
+		// The pause is over: the task is tried again.
+		w.liftPause(PauseBotCheck)
+		w.execute(context.Background(), task, uint64(i), nil)
+		got, _ := s.GetTask(task.ID)
+		if got.Status != models.TaskStatusQueued {
+			t.Fatalf("attempt %d left the task %s, want it to wait in the queue", i, got.Status)
+		}
+		if got.DeferAttempts != i {
+			t.Fatalf("attempt %d spent %d postponements, want %d", i, got.DeferAttempts, i)
+		}
+	}
+	// The next attempt is the last one: the task is given up on.
+	w.liftPause(PauseBotCheck)
+	w.execute(context.Background(), task, uint64(limit+1), nil)
+	got, _ := s.GetTask(task.ID)
+	if got.Status != models.TaskStatusFailed {
+		t.Fatalf("the task is %s, want it to be given up on", got.Status)
+	}
+	if got.ErrorCode != "bot_check" {
+		t.Fatalf("the error code is %q, want %q", got.ErrorCode, "bot_check")
+	}
+}
+
+// TestBotCheckIsRetriedAfterTheCooldown: the block is over, and the task
+// that waited for it is tried again instead of staying in the queue for
+// ever (Issue #76).
+func TestBotCheckIsRetriedAfterTheCooldown(t *testing.T) {
+	fakeRefusedYTDLP(t, false)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	defer w.Stop()
+
+	// The gap between two downloads is kept short, so that the retry of
+	// this test does not take half a minute.
+	cfg := s.GetConfig()
+	cfg.DownloadIntervalSeconds = 1
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+
+	got, _ := s.GetTask(task.ID)
+	if got.DeferAttempts != 1 {
+		t.Fatalf("the task was postponed %d times, want 1", got.DeferAttempts)
+	}
+
+	// The block is over: the watcher lifts the pause and starts the task
+	// again.
+	w.mu.Lock()
+	w.botCheckUntil = time.Now().Add(-time.Second)
+	w.mu.Unlock()
+	w.tick()
+
+	// The task was tried again, and it was refused again: it waits for
+	// the next cooldown.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		got, _ = s.GetTask(task.ID)
+		if got.DeferAttempts >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the task was not tried again: it was postponed %d times", got.DeferAttempts)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestStaleCookiesPostponeTheTask: the account cookies the browser rotated
+// are no longer accepted. The task says that, the queue waits for a new
+// export, and no request is wasted on YouTube in the meantime (Issue #75).
+func TestStaleCookiesPostponeTheTask(t *testing.T) {
+	callsFile := fakeRefusedYTDLP(t, true)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+
+	got, ok := s.GetTask(task.ID)
+	if !ok {
+		t.Fatal("the task is gone")
+	}
+	if got.Status != models.TaskStatusQueued {
+		t.Fatalf("the task is %s, want it to wait in the queue", got.Status)
+	}
+	// The stale cookies are named, not the bot check they cause.
+	if got.ErrorCode != "cookie_invalid" {
+		t.Fatalf("the error code is %q, want %q", got.ErrorCode, "cookie_invalid")
+	}
+	if got.DeferReason != "cookie_invalid" {
+		t.Fatalf("the defer reason is %q, want %q", got.DeferReason, "cookie_invalid")
+	}
+	if !strings.Contains(got.ErrorMessage, "cookies") {
+		t.Fatalf("the message does not say what to do: %q", got.ErrorMessage)
+	}
+
+	reason, _, paused := w.QueuePause()
+	if !paused || reason != PauseCookieInvalid {
+		t.Fatalf("the queue is not paused for the stale cookies: %q", reason)
+	}
+
+	// The second download does not reach YouTube either.
+	second := queuedDownload(t, s, "vid2")
+	w.execute(context.Background(), second, 2, nil)
+	if calls := ytDLPCalls(t, callsFile); calls != 1 {
+		t.Fatalf("yt-dlp was called %d times, want 1: the queue kept talking with stale cookies", calls)
+	}
+}

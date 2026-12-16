@@ -118,8 +118,20 @@ type Task struct {
 	// PartialBytes is the number of bytes the last attempt of this
 	// download left on disk. A task with bytes can be continued
 	// (Issue #64).
-	PartialBytes int64     `json:"partialBytes,omitempty"`
-	CreatedAt    time.Time `json:"createdAt"`
+	PartialBytes int64 `json:"partialBytes,omitempty"`
+	// DeferReason says why the task was postponed: the session was
+	// refused, and the queue waits for it to cool down before the task is
+	// tried again (Issue #75, #76).
+	DeferReason string `json:"deferReason,omitempty"`
+	// RetryAfter is the moment the postponed task is tried again. It is
+	// empty when the task waits for something a person has to do, such
+	// as exporting new cookies (Issue #75, #76).
+	RetryAfter *time.Time `json:"retryAfter,omitempty"`
+	// DeferAttempts counts the postponements of this task. The task is
+	// given up on once the count is over the limit, so that it does not
+	// talk to YouTube for ever (Issue #76).
+	DeferAttempts int       `json:"deferAttempts,omitempty"`
+	CreatedAt     time.Time `json:"createdAt"`
 	// UpdatedAt is the moment the status last changed. It is zero for
 	// tasks that were stored before this field existed.
 	UpdatedAt   time.Time  `json:"updatedAt"`
@@ -194,8 +206,12 @@ type Config struct {
 	// MaxResumeTimes is how often a download that was cut off continues
 	// on its own before it is given up. 0 means "not set" and falls back
 	// to the default (Issue #68).
-	MaxResumeTimes int             `json:"maxResumeTimes,omitempty"`
-	Series         *SeriesSettings `json:"series,omitempty"` // global series defaults; nil = disabled
+	MaxResumeTimes int `json:"maxResumeTimes,omitempty"`
+	// MaxBotCheckRetries is how often a task is postponed after YouTube
+	// refused the session before it is given up. 0 means "not set" and
+	// falls back to the default (Issue #76).
+	MaxBotCheckRetries int             `json:"maxBotCheckRetries,omitempty"`
+	Series             *SeriesSettings `json:"series,omitempty"` // global series defaults; nil = disabled
 }
 
 type State struct {

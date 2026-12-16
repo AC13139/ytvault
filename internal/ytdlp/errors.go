@@ -35,6 +35,9 @@ const (
 	// KindFormatUnavailable is a video that does not offer the format the
 	// request asked for.
 	KindFormatUnavailable Kind = "format_unavailable"
+	// KindCookieInvalid is the account cookies no longer being accepted
+	// (Issue #75).
+	KindCookieInvalid Kind = "cookie_invalid"
 )
 
 // Error is a yt-dlp failure with a classification and a message for the user.
@@ -82,6 +85,39 @@ func withoutWarnings(stderr string) string {
 	return strings.Join(kept, "\n")
 }
 
+// cookieInvalidNeedles are the words yt-dlp uses when the account cookies
+// are no longer accepted. The browser rotates them, and the file the user
+// exported keeps the old values (Issue #75).
+var cookieInvalidNeedles = []string{
+	"no longer valid",
+	"have been rotated",
+	"rotated in the browser",
+}
+
+// CookieInvalid reports whether the output of a yt-dlp run says that the
+// account cookies are no longer valid (Issue #75).
+//
+// The warning is a warning: the run does not fail because of it, and it
+// says nothing about why the run failed. It is still the fact that decides
+// whether a bot check is the session's doing or the cookies' — and the
+// cookies are the thing a person can fix.
+//
+// The wording of the warning differs between the yt-dlp versions ("The
+// provided YouTube account cookies are no longer valid" and "The cookies
+// provided are no longer valid"), so the line has to mention the cookies
+// and the words of the warning together.
+func CookieInvalid(stderr string) bool {
+	for _, line := range strings.Split(strings.ToLower(stderr), "\n") {
+		if !strings.Contains(line, "cookie") {
+			continue
+		}
+		if contains(line, cookieInvalidNeedles...) {
+			return true
+		}
+	}
+	return false
+}
+
 // Classify maps the output of a failed yt-dlp run to a Kind.
 //
 // The order matters. "Video unavailable. ... The current session has been
@@ -90,6 +126,26 @@ func withoutWarnings(stderr string) string {
 // same goes for "Sign in to confirm you're not a bot", which also contains
 // "Sign in".
 func Classify(stderr string) Kind {
+	kind := classifyOutput(stderr)
+	// The account cookies the browser rotated are the reason behind most
+	// of the bot checks: without a login YouTube sees a guest, and a
+	// guest is what the bot check refuses. The warning that says so is
+	// gone from the text below, so it is read here (Issue #75).
+	//
+	// A failure that has a reason of its own keeps it: a video that is
+	// gone is gone whatever the cookies say.
+	switch kind {
+	case KindBotCheck, KindAuth, KindUnknown:
+		if CookieInvalid(stderr) {
+			return KindCookieInvalid
+		}
+	}
+	return kind
+}
+
+// classifyOutput maps the output of a failed yt-dlp run to a Kind, with
+// the warnings left out.
+func classifyOutput(stderr string) Kind {
 	s := strings.ToLower(withoutWarnings(stderr))
 	switch {
 	case contains(s, "rate-limited by youtube", "http error 429"):
@@ -141,6 +197,7 @@ var kindMessage = map[Kind]string{
 	KindInternal:          "yt-dlp 自身报错，不是这个视频的问题。",
 	KindNetwork:           "网络错误。",
 	KindFormatUnavailable: "这个视频没有可用的下载格式（请求的格式它没有提供）。",
+	KindCookieInvalid:     "cookies 已失效（浏览器把它们轮转了）。请重新导出 cookies 后重试；队列会先停下来等新的 cookies。",
 	KindUnknown:           "下载失败。",
 }
 

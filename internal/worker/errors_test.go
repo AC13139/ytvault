@@ -21,6 +21,7 @@ func TestFailureCode(t *testing.T) {
 		ytdlp.KindInternal:          "extractor_internal",
 		ytdlp.KindNetwork:           "network",
 		ytdlp.KindFormatUnavailable: "format_unavailable",
+		ytdlp.KindCookieInvalid:     "cookie_invalid",
 		ytdlp.KindUnknown:           "execution_failed",
 	}
 	for kind, want := range cases {

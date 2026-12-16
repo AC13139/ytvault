@@ -27,6 +27,8 @@ Self-hosted YouTube archive system. Add channels, playlists, or individual video
 - **Indexing** — scans a source with `yt-dlp` and stores all video metadata
 - **Downloading** — downloads video+audio merged to MP4 via `ffmpeg`
 - **Interrupted downloads** — a download that is cut off keeps the bytes it fetched; the task continues from them on its own (up to *Max resume times*, three by default) or on demand with **Resume**. A task that continues goes to the front of the download queue, so it does not wait behind everything that was queued after it. The queue is rebuilt when the app starts, so a restart does not lose the tasks that were waiting for their turn
+- **Refused sessions** — when YouTube refuses the session as a bot, the queue pauses for a few minutes and the task is tried again afterwards (up to *Max bot-check retries*, three by default). A block that lasts a few minutes is not a failure, and the videos that failed during it often go through after it
+- **Stale cookies** — the account cookies the browser rotated are no longer accepted. The app says so instead of blaming the video, checks the cookies while the queue is idle, and waits for a new export instead of wasting requests on YouTube
 - **Scheduler** — set per-source intervals (1h–1 week); auto-download newly found videos
 - **Media management** — pin videos, per-source retention policies, auto-cleanup
 - **Series mode (Emby / Jellyfin)** — organize downloads as TV shows: `Series/<name>/Season …/` folders, `tvshow.nfo` + episode `.nfo` metadata, thumbnails, year/month/week seasons, stable date-based episode numbers, and a one-time migration for existing libraries
@@ -260,6 +262,7 @@ Configure download behavior and appearance.
 - **Max concurrent downloads** — 1 to 5 parallel downloads
 - **Download interval** — the gap between two yt-dlp runs (5 seconds to 10 minutes). A longer interval means fewer requests per hour and a session that is less likely to get rate-limited
 - **Max resume times** — how often a download that was cut off continues on its own (1 to 10, default 3). A task that continues goes to the front of the queue, so it does not wait behind everything that was queued after it
+- **Max bot-check retries** — how often a task that YouTube refused as a bot is put back into the queue after the session has cooled down (1 to 10, default 3). The task is given up after that, so a session that is refused over and over is not talked to for ever
 - **Default retention** — global cleanup policy (per-source can override)
 
 ---
@@ -470,7 +473,7 @@ docker compose exec ytvault nfoclean --root /downloads --state /data/state.json 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/tasks` | List all tasks |
-| `GET` | `/api/v1/tasks/queue` | Queue state: queued/running counts and when the next download starts |
+| `GET` | `/api/v1/tasks/queue` | Queue state: queued/running counts, when the next download starts, and why the queue is paused (`pauseReason`: `rate_limited`, `bot_check` or `cookie_invalid`) |
 | `POST` | `/api/v1/tasks/{id}/start` | Start a queued task |
 | `POST` | `/api/v1/tasks/{id}/cancel` | Cancel a running task |
 | `POST` | `/api/v1/tasks/{id}/retry` | Retry a failed task (from the start) |

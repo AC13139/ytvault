@@ -542,6 +542,13 @@ func (s *Store) SucceedTask(id string) error {
 		// The download is done: there is nothing left to continue from
 		// (Issue #64).
 		task.PartialBytes = 0
+		// The task waited for a session that had cooled down, and the
+		// error it carried belongs to that wait, not to the download
+		// (Issue #75, #76).
+		task.DeferReason = ""
+		task.RetryAfter = nil
+		task.ErrorCode = ""
+		task.ErrorMessage = ""
 		return s.saveLocked()
 	}
 	return fmt.Errorf("task %s not found", id)
@@ -1112,6 +1119,45 @@ func (s *Store) CreateIndexTask(sourceID string, autoDownload bool, dateAfter st
 	return task, nil
 }
 
+// DeferTask puts a task back into the queue after a failure that clears by
+// itself (Issue #75, #76).
+//
+// The task keeps its error code and message, so the view can say why it
+// waits, and it carries the moment it is tried again. A task that waits for
+// a person — new cookies, say — has no such moment.
+func (s *Store) DeferTask(id, code, message string, retryAt *time.Time, attempts int) (models.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Tasks {
+		task := &s.state.Tasks[i]
+		if task.ID != id {
+			continue
+		}
+		if task.Status != models.TaskStatusFailed && task.Status != models.TaskStatusRunning &&
+			task.Status != models.TaskStatusQueued {
+			return models.Task{}, fmt.Errorf("cannot postpone a task that is %s", task.Status)
+		}
+		task.Status = models.TaskStatusQueued
+		// A postponed task starts from the top: the bytes of an earlier
+		// attempt are not continued (Issue #64).
+		task.Resume = false
+		task.AutoResume = false
+		task.PartialBytes = 0
+		task.DeferReason = code
+		task.RetryAfter = retryAt
+		task.DeferAttempts = attempts
+		task.ErrorCode = code
+		task.ErrorMessage = message
+		task.UpdatedAt = time.Now().UTC()
+		task.CompletedAt = nil
+		if err := s.saveLocked(); err != nil {
+			return models.Task{}, err
+		}
+		return *task, nil
+	}
+	return models.Task{}, fmt.Errorf("task %s not found", id)
+}
+
 // RequeueTask resets a failed task back to queued status.
 //
 // The task starts from the top: whatever an earlier attempt had fetched is
@@ -1132,6 +1178,9 @@ func (s *Store) RequeueTask(id string) (models.Task, error) {
 		task.AutoResume = false
 		task.ResumeAttempts = 0
 		task.PartialBytes = 0
+		task.DeferReason = ""
+		task.RetryAfter = nil
+		task.DeferAttempts = 0
 		task.ErrorCode = ""
 		task.ErrorMessage = ""
 		task.UpdatedAt = time.Now().UTC()
@@ -1308,6 +1357,17 @@ const (
 	MaxResumeTimesLimit = 10
 )
 
+// Bounds of the postponements of a task that YouTube refused (Issue #76).
+const (
+	// DefaultMaxBotCheckRetries is how often a task was put back into the
+	// queue after a bot check before the setting existed.
+	DefaultMaxBotCheckRetries = 3
+	// MaxBotCheckRetriesLimit caps the setting: a session that is refused
+	// over and over would keep talking to YouTube, which is the thing that
+	// makes the session worse (Issue #28).
+	MaxBotCheckRetriesLimit = 10
+)
+
 // Folder naming presets (yt-dlp output template fragments)
 var FolderPresets = map[string]string{
 	"channel":       "%(uploader,channel,id)s",
@@ -1374,6 +1434,7 @@ func (s *Store) GetConfig() models.Config {
 			MaxConcurrent:           1,
 			DownloadIntervalSeconds: DefaultDownloadIntervalSeconds,
 			MaxResumeTimes:          DefaultMaxResumeTimes,
+			MaxBotCheckRetries:      DefaultMaxBotCheckRetries,
 		}
 		c.Series = defaultSeriesSettings()
 		return c
@@ -1411,6 +1472,14 @@ func (s *Store) GetConfig() models.Config {
 	}
 	if c.MaxResumeTimes > MaxResumeTimesLimit {
 		c.MaxResumeTimes = MaxResumeTimesLimit
+	}
+	// A stored config without the setting keeps the number of
+	// postponements the app used before it existed (Issue #76).
+	if c.MaxBotCheckRetries <= 0 {
+		c.MaxBotCheckRetries = DefaultMaxBotCheckRetries
+	}
+	if c.MaxBotCheckRetries > MaxBotCheckRetriesLimit {
+		c.MaxBotCheckRetries = MaxBotCheckRetriesLimit
 	}
 	c.Series = applySeriesDefaults(c.Series)
 	return c
@@ -1472,6 +1541,14 @@ func (s *Store) UpdateConfig(cfg models.Config) error {
 	}
 	if cfg.MaxResumeTimes > MaxResumeTimesLimit {
 		cfg.MaxResumeTimes = MaxResumeTimesLimit
+	}
+	// The number of postponements is clamped here as well as on read, so
+	// the file holds the value the worker will actually use (Issue #76).
+	if cfg.MaxBotCheckRetries <= 0 {
+		cfg.MaxBotCheckRetries = DefaultMaxBotCheckRetries
+	}
+	if cfg.MaxBotCheckRetries > MaxBotCheckRetriesLimit {
+		cfg.MaxBotCheckRetries = MaxBotCheckRetriesLimit
 	}
 	s.state.Config = &cfg
 	return s.saveLocked()
