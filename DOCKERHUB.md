@@ -67,10 +67,10 @@ docker compose up -d
 
 ```bash
 # Specific version
-docker pull ac13139/ytvault:1.4.0
+docker pull ac13139/ytvault:1.4.1
 
 # In docker-compose.yml
-image: ac13139/ytvault:1.4.0
+image: ac13139/ytvault:1.4.1
 ```
 
 ## Environment Variables
@@ -123,7 +123,7 @@ Manage your YouTube sources. Click **+ Create** to add a channel, playlist, or v
 Browse all videos with thumbnails. Filter by source or status, search titles by text, and sort by download time, title, or duration. Download individual items or use **Download All** for batch operations. Pin important videos to protect them from auto-cleanup.
 
 ### Tasks
-Monitor index and download operations. Start, stop, retry, or remove tasks. Bulk actions: stop all running, retry all failed, clear completed. Sort by creation time, last change or title. While the queue waits for the download interval, the title counts down to the next task.
+Monitor index and download operations. Start, stop, retry, or remove tasks. Bulk actions: stop all running, retry all failed, clear completed. Sort by creation time, last change or title. While the queue waits for the download interval, the title counts down to the next task. When YouTube refuses the session as a bot, the queue pauses and the task is tried again after the session cools down instead of failing right away; account cookies that the browser rotated are reported as such, and the queue waits for a new export.
 
 ### Schedules
 Set up recurring scans. Edit interval, date filter, and auto-download inline — changes save automatically. Start/pause schedules without removing them.
