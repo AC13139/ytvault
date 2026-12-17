@@ -714,6 +714,8 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 				statusCell += ` <span class="src-meta" style="font-size:11px" title="The video is gone: private, deleted or members-only. There is nothing to retry.">unavailable</span>`
 			case "stalled":
 				statusCell += ` <span class="src-meta" style="font-size:11px" title="The download made no progress; resume it to continue from the bytes already on disk.">no progress — Resume</span>`
+			case "no_formats":
+				statusCell += ` <span class="src-meta" style="font-size:11px" title="The session got no usable format list (only storyboards or none). Usually the session or the exit was throttled; try again later.">no usable formats</span>`
 			}
 		}
 		// A task that waits for a session that has cooled down is not

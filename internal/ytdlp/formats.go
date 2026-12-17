@@ -3,6 +3,7 @@ package ytdlp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -17,6 +18,10 @@ import (
 // Listing what the video does have and picking the best of that list is
 // the second chance such a video deserves: the download that failed on the
 // format goes on with a format that exists.
+
+// errNoFormats says that the format list holds nothing the download path
+// can use (Issue #79).
+var errNoFormats = errors.New("yt-dlp listed no formats")
 
 // formatInfo is one entry of the "formats" array of yt-dlp's JSON output.
 type formatInfo struct {
@@ -91,7 +96,7 @@ func listFormats(ctx context.Context, videoURL, client string, guest bool) ([]fo
 		}
 	}
 	if len(formats) == 0 {
-		return nil, fmt.Errorf("yt-dlp listed no formats")
+		return nil, errNoFormats
 	}
 	return formats, nil
 }

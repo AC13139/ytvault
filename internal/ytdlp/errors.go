@@ -33,8 +33,14 @@ const (
 	// KindNetwork is a connection that failed.
 	KindNetwork Kind = "network"
 	// KindFormatUnavailable is a video that does not offer the format the
-	// request asked for.
+	// request asked for, although it does offer formats.
 	KindFormatUnavailable Kind = "format_unavailable"
+	// KindNoFormats is a video whose format list holds no usable stream
+	// at all — the formats exist but are only storyboards, or the list
+	// is empty. Unlike a video without the requested format, this is
+	// usually the session: a degraded player response on an exit that is
+	// being throttled lists nothing worth downloading (Issue #79).
+	KindNoFormats Kind = "no_formats"
 	// KindCookieInvalid is the account cookies no longer being accepted
 	// (Issue #75).
 	KindCookieInvalid Kind = "cookie_invalid"
@@ -193,7 +199,12 @@ func classifyOutput(stderr string) Kind {
 		"attributeerror", "nameerror", "keyerror", "traceback (most recent call last)"):
 		return KindInternal
 	case contains(s, "timed out", "connection reset", "connection aborted",
-		"connection refused", "http error 5", "temporary failure in name resolution"):
+		"connection refused", "http error 5", "temporary failure in name resolution",
+		// A transfer that died mid-way: "[download] Got error: N bytes
+		// read, M more expected" and "0 bytes read. Giving up after 3
+		// retries". They are a network failure that a resume continues
+		// from, not an unknown failure (Issue #79).
+		"more expected", "bytes read. giving up"):
 		return KindNetwork
 	case contains(s, "requested format is not available", "requested format not available"):
 		// The weakest signal comes last: a message can carry a bot check,
@@ -226,6 +237,7 @@ var kindMessage = map[Kind]string{
 	KindInternal:          "yt-dlp 自身报错，不是这个视频的问题。",
 	KindNetwork:           "网络错误。",
 	KindFormatUnavailable: "这个视频没有可用的下载格式（请求的格式它没有提供）。",
+	KindNoFormats:         "这个视频在当前会话下没有拿到任何可用的音视频格式（格式列表里只有故事板或为空）。通常是会话或出口被降级了，稍后再试会恢复。",
 	KindCookieInvalid:     "cookies 已失效（浏览器把它们轮转了）。请重新导出 cookies 后重试；这个任务会等新的 cookies。",
 	KindUnknown:           "下载失败。",
 }

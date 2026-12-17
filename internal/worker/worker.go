@@ -872,6 +872,8 @@ func failureCode(err error) string {
 			return "network"
 		case ytdlp.KindFormatUnavailable:
 			return "format_unavailable"
+		case ytdlp.KindNoFormats:
+			return "no_formats"
 		case ytdlp.KindCookieInvalid:
 			return "cookie_invalid"
 		}

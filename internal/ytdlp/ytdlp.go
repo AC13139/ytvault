@@ -753,7 +753,12 @@ func download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 		retryKind := KindFormatUnavailable
 		retryStderr := ferr.Error()
 		var yerr *Error
-		if errors.As(ferr, &yerr) {
+		if errors.Is(ferr, errNoFormats) {
+			// The video has no usable stream at all, not a format the
+			// request asked for and the video lacks: the session could
+			// not see the formats (Issue #79).
+			retryKind = KindNoFormats
+		} else if errors.As(ferr, &yerr) {
 			if yerr.Kind != KindUnknown {
 				retryKind = yerr.Kind
 			}
@@ -811,7 +816,7 @@ func retryWithAvailableFormat(ctx context.Context, videoURL, template, client, u
 	}
 	selector := formatSelector(formats)
 	if selector == "" {
-		return "", fmt.Errorf("the video offers no usable format")
+		return "", fmt.Errorf("%w: the video offers no usable stream", errNoFormats)
 	}
 	log.Printf("ytdlp: format %q is not available for %q, retrying with %q", usedFormat, videoURL, selector)
 	out, stderr, err := runYTDLP(ctx, downloadArgsFor(videoURL, template, client, selector, guest))
