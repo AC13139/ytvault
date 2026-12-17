@@ -1148,7 +1148,8 @@ func (s *Store) DeferTask(id, code, message string, retryAt *time.Time, attempts
 		task.DeferAttempts = attempts
 		task.ErrorCode = code
 		task.ErrorMessage = message
-		task.UpdatedAt = time.Now().UTC()
+		task.DeferredAt = time.Now().UTC()
+		task.UpdatedAt = task.DeferredAt
 		task.CompletedAt = nil
 		if err := s.saveLocked(); err != nil {
 			return models.Task{}, err

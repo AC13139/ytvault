@@ -20,6 +20,7 @@ package worker
 // cooled down.
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -143,19 +144,21 @@ func (w *Worker) Pause() (PauseInfo, bool) {
 // waitingForCookies tells whether the queue has nothing to do but wait for
 // new cookies.
 //
-// It is the case when the cookies are known to be stale, every task that
-// waits is waiting for them, and nothing runs: the queue is not stopped,
-// but it cannot go on either, and the view has to say that (Issue #85).
+// It is the case when every task that waits is waiting for the cookies
+// and nothing runs: the queue is not stopped, but it cannot go on either,
+// and the view has to say that (Issue #85).
 func (w *Worker) waitingForCookies() bool {
-	if !w.cookiesStale() {
-		return false
-	}
 	tasks := w.store.ListQueuedDownloadTasks()
 	if len(tasks) == 0 {
 		return false
 	}
 	for _, t := range tasks {
 		if t.DeferReason != string(PauseCookieInvalid) {
+			return false
+		}
+		if w.cookieWaitOver(t) {
+			// The task may run: the queue is not waiting for the
+			// cookies.
 			return false
 		}
 	}
@@ -194,8 +197,17 @@ func (w *Worker) noteBotCheck() time.Time {
 // downloads that go through as a guest are the majority. The task that
 // could not be fetched waits for new cookies instead (Issue #85).
 func (w *Worker) noteCookieInvalid() {
-	log.Printf("worker: the account cookies are no longer valid")
-	w.rememberCookieCheck(cookieStale, "cookies 已失效（浏览器把它们轮转了），请重新导出 cookies。")
+	w.mu.Lock()
+	changed := w.cookieState != cookieStale
+	w.cookieState = cookieStale
+	w.cookieCheckMsg = "cookies 已失效（浏览器把它们轮转了），请重新导出 cookies。"
+	// The verdict about the cookies replaces the reason why a check
+	// could not be made: the cookies are known now.
+	w.cookieCheckErr = ""
+	w.mu.Unlock()
+	if changed {
+		log.Printf("worker: the account cookies are no longer valid")
+	}
 	w.StartWatcher()
 }
 
@@ -359,17 +371,16 @@ func (w *Worker) resumeQueue() {
 // runnableTasks returns the queued download tasks that can run now.
 //
 // A task that waits for new cookies waits for a person: only a new export
-// ends that wait, so it is left alone until a check says that the cookies
-// work (Issue #85).
+// ends that wait, so it is left alone until the cookie file is replaced
+// or the user says that the cookies are new (Issue #85, #91).
 //
 // A task that waits for a session that has cooled down is not held back
 // here: the cooldown is the pause of the queue, and the queue is only
 // asked for tasks when it is not paused (Issue #76).
 func (w *Worker) runnableTasks() []models.Task {
-	cookiesWork := w.cookiesWork()
 	var out []models.Task
 	for _, t := range w.store.ListQueuedDownloadTasks() {
-		if t.DeferReason == string(PauseCookieInvalid) && !cookiesWork {
+		if t.DeferReason == string(PauseCookieInvalid) && !w.cookieWaitOver(t) {
 			continue
 		}
 		out = append(out, t)
@@ -377,28 +388,80 @@ func (w *Worker) runnableTasks() []models.Task {
 	return out
 }
 
-// cookiesWork tells whether a check of the account cookies found them
-// working.
+// cookieWaitOver tells whether a task that waits for new cookies may run
+// now.
 //
-// A task that waits for the cookies is only let go on such an answer: a
-// check that failed says nothing about the cookies, and letting the task
-// go would spend one of its attempts on a guess (Issue #85).
+// The wait ends when the cookie file was replaced after the task was
+// postponed, when the user says that the cookies are new, or when a check
+// found that the cookies work (Issue #91).
 //
-// It is the answer of the check, not a promise: a cookie file that goes
-// bad after the check is found out by the next download, and the task that
-// fails then waits for new cookies (Issue #85).
-func (w *Worker) cookiesWork() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.cookieState == cookieOK
+// A check that could not be made does not end the wait and does not begin
+// one: the check is a hint, and on an exit where it cannot be made it
+// would keep the queue waiting for cookies that are fine (Issue #91).
+func (w *Worker) cookieWaitOver(t models.Task) bool {
+	moment := deferredAt(t)
+	if w.cookieFileChangedAfter(moment) {
+		return true
+	}
+	if w.cookieOverrideAfter(moment) {
+		return true
+	}
+	return w.cookiesWorkSince(moment)
 }
 
-// cookiesStale tells whether a check of the account cookies found them
-// rotated.
-func (w *Worker) cookiesStale() bool {
+// deferredAt says when the task was postponed the last time.
+//
+// It is the moment the postponement happened, not the moment the task
+// was last written: a download that was cut off records its bytes and
+// moves the task, and that must not look like a new postponement
+// (Issue #91).
+func deferredAt(t models.Task) time.Time {
+	if !t.DeferredAt.IsZero() {
+		return t.DeferredAt
+	}
+	// A task that was stored before the moment was kept: the moment it
+	// was last written is the best guess.
+	return t.UpdatedAt
+}
+
+// cookieFileChangedAfter tells whether the cookie file was written after
+// the given moment.
+//
+// The file is what a person replaces when they export the cookies again,
+// and the app never writes it itself: yt-dlp works on a copy of it
+// (Issue #75).
+func (w *Worker) cookieFileChangedAfter(moment time.Time) bool {
+	if w.cookiesPath == "" {
+		return false
+	}
+	fi, err := os.Stat(w.cookiesPath)
+	if err != nil {
+		return false
+	}
+	return fi.ModTime().After(moment)
+}
+
+// cookieOverrideAfter tells whether the user released the tasks that wait
+// for cookies after the given moment.
+func (w *Worker) cookieOverrideAfter(moment time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.cookieState == cookieStale
+	return w.cookieOverrideAt.After(moment)
+}
+
+// cookiesWorkSince tells whether a check of the account cookies found
+// them working after the given moment.
+//
+// The moment matters: a check that found the cookies working before the
+// task was postponed says nothing about them now, and releasing the task
+// on it would spend its attempts on a guess (Issue #85, #91).
+//
+// A check that failed says nothing about the cookies either way: it is
+// not an answer, and the wait goes on (Issue #91).
+func (w *Worker) cookiesWorkSince(moment time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cookieState == cookieOK && w.cookieOKAt.After(moment)
 }
 
 // ── The watcher ───────────────────────────────────────────────────────────────
@@ -434,9 +497,15 @@ func (w *Worker) Stop() {
 	w.watcherStop = nil
 	w.watcherRunning = false
 	w.watcherStopped = true
+	cancel := w.checkCancel
+	w.checkCancel = nil
 	w.mu.Unlock()
 	if stop != nil {
 		close(stop)
+	}
+	// A check that is running is ended with the worker (Issue #91).
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -470,8 +539,12 @@ func (w *Worker) tick() {
 	w.resumeQueue()
 	// The cookies are checked now and then, so that invalid cookies are
 	// found before a download is refused because of them (Issue #75).
+	//
+	// The check runs in its own goroutine: it talks to YouTube, and a
+	// route that is cut off makes it wait for its timeout. The watcher
+	// must go on feeding the queue while it does (Issue #91).
 	if w.cookieCheckDue() {
-		w.checkCookies()
+		go w.checkCookies()
 	}
 }
 
@@ -537,14 +610,26 @@ func (w *Worker) checkCookies() {
 		w.mu.Unlock()
 		return
 	}
+	if w.watcherStopped {
+		// The worker is stopping: no check is worth starting.
+		w.mu.Unlock()
+		return
+	}
+	// The check is ended when the worker stops: it talks to YouTube, and
+	// a yt-dlp that is left behind would keep talking after the app is
+	// gone (Issue #91).
+	ctx, cancel := context.WithCancel(context.Background())
 	w.checkRunning = true
 	w.checkPending = false
+	w.checkCancel = cancel
 	w.lastCookieCheck = time.Now()
 	w.mu.Unlock()
+	defer cancel()
 
 	defer func() {
 		w.mu.Lock()
 		w.checkRunning = false
+		w.checkCancel = nil
 		pending := w.checkPending
 		w.checkPending = false
 		w.mu.Unlock()
@@ -557,20 +642,26 @@ func (w *Worker) checkCookies() {
 
 	// The verdict is the one the view gets, so that the button in the
 	// view and the queue never disagree about the same file (Issue #83).
-	verdict := ytdlp.CheckCookieFile(path)
+	//
+	// What the check found holds from when it began: a check that began
+	// before a task was postponed does not say the cookies work after
+	// it (Issue #91).
+	started := time.Now()
+	verdict := ytdlp.CheckCookieFile(ctx, path)
 	switch {
 	case verdict.Stale:
 		// The cookies are stale, even when the check itself got
 		// through: the browser rotated them and yt-dlp says so.
 		log.Printf("worker: the account cookies are no longer valid")
-		w.rememberCookieCheck(cookieStale, verdict.Message)
-	case !verdict.Valid && ytdlp.Classify(verdict.Output) == ytdlp.KindBotCheck:
-		log.Printf("worker: youtube refused the session while the cookies were checked")
-		// The session was refused, not the cookies: what the last
-		// check said about them stands.
-		w.noteBotCheck()
-	case !verdict.Valid:
-		log.Printf("worker: the cookie check failed for another reason")
+		w.rememberCookieCheck(cookieStale, verdict.Message, started)
+	case verdict.Failed:
+		log.Printf("worker: the cookie check could not be made: %s", verdict.Message)
+		if ytdlp.Classify(verdict.Output) == ytdlp.KindBotCheck {
+			// The session was refused, not the cookies: what the last
+			// check said about them stands.
+			log.Printf("worker: youtube refused the session while the cookies were checked")
+			w.noteBotCheck()
+		}
 		// The check failed, not the cookies: what the last check said
 		// about them stands. A guess would spend an attempt of a task
 		// that waits for the cookies (Issue #85).
@@ -578,12 +669,13 @@ func (w *Worker) checkCookies() {
 		// The next check comes sooner: the answer may be one request
 		// away, and a task that waits for the cookies should not wait
 		// long for it.
+		w.rememberCookieCheckFailure(verdict.Message)
 		w.mu.Lock()
 		w.lastCookieCheck = time.Now().Add(-cookieCheckInterval + cookieCheckRetry)
 		w.mu.Unlock()
 	default:
 		log.Printf("worker: the account cookies are valid")
-		w.rememberCookieCheck(cookieOK, verdict.Message)
+		w.rememberCookieCheck(cookieOK, verdict.Message, started)
 		// The cookies work again: the tasks that waited for them may
 		// run (Issue #85).
 		w.resumeQueue()
@@ -592,11 +684,37 @@ func (w *Worker) checkCookies() {
 
 // rememberCookieCheck keeps what the last check of the cookies found, so
 // that the view can say it without checking again (Issue #75).
-func (w *Worker) rememberCookieCheck(state cookieState, message string) {
+func (w *Worker) rememberCookieCheck(state cookieState, message string, at time.Time) {
 	w.mu.Lock()
 	w.cookieState = state
 	w.cookieCheckMsg = message
+	w.cookieCheckErr = ""
+	if state == cookieOK {
+		w.cookieOKAt = at
+	}
 	w.mu.Unlock()
+}
+
+// rememberCookieCheckFailure keeps the reason why the last check could
+// not be made, without changing what the last check concluded.
+//
+// A check that failed says nothing about the cookies, and the reason it
+// failed is what the user needs to see: on an exit where YouTube cannot
+// be reached, "the check failed" is the whole story (Issue #91).
+func (w *Worker) rememberCookieCheckFailure(message string) {
+	w.mu.Lock()
+	w.cookieCheckErr = message
+	w.mu.Unlock()
+}
+
+// CookieCheckError says why the last check of the cookies could not be
+// made, if it could not.
+//
+// It is empty when the last check worked.
+func (w *Worker) CookieCheckError() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cookieCheckErr
 }
 
 // CookieStatus reports what the last check of the account cookies found,
@@ -622,15 +740,42 @@ func (w *Worker) CookieStatus() (valid bool, known bool, message string) {
 // A check that failed says nothing about the cookies, so it changes
 // nothing: the verdict of the last check stands (Issue #85).
 func (w *Worker) CookieVerdictFound(v ytdlp.CookieVerdict) {
+	at := v.At
+	if at.IsZero() {
+		at = time.Now()
+	}
 	switch {
 	case v.Stale:
-		w.rememberCookieCheck(cookieStale, v.Message)
+		w.rememberCookieCheck(cookieStale, v.Message, at)
 	case v.Valid:
-		w.rememberCookieCheck(cookieOK, v.Message)
+		w.rememberCookieCheck(cookieOK, v.Message, at)
 		// The cookies work again: the tasks that waited for them may
 		// run (Issue #85).
 		w.resumeQueue()
+	case v.Failed:
+		w.rememberCookieCheckFailure(v.Message)
 	}
+}
+
+// AssumeCookiesNew tells the worker that the user says the account
+// cookies are new.
+//
+// The check of the cookies can fail on an exit where the check itself
+// cannot be made, and then nobody can tell the queue that the cookies
+// are good again (Issue #91). A person can: this is what releases the
+// tasks that wait for the cookies.
+func (w *Worker) AssumeCookiesNew() {
+	w.mu.Lock()
+	w.cookieOverrideAt = time.Now()
+	// The cookies are not known to be good: the next download or check
+	// says the truth.
+	w.cookieState = cookieUnknown
+	w.cookieOKAt = time.Time{}
+	w.cookieCheckMsg = "已按你的确认放行（还没有验证）。"
+	w.cookieCheckErr = ""
+	w.mu.Unlock()
+	log.Printf("worker: the user says the account cookies are new; the tasks that wait for them may run")
+	w.resumeQueue()
 }
 
 // CookiesChanged tells the worker that the cookies file has been replaced,
@@ -640,9 +785,14 @@ func (w *Worker) CookiesChanged() {
 	// The verdict of the last check is about the old file.
 	w.cookieState = cookieUnknown
 	w.cookieCheckMsg = ""
+	w.cookieCheckErr = ""
+	w.cookieOKAt = time.Time{}
 	// The check runs right away instead of waiting for the next tick.
 	w.checkPending = true
 	w.mu.Unlock()
 	w.StartWatcher()
 	go w.checkCookies()
+	// The file is new: the tasks that waited for the cookies may run
+	// (Issue #91).
+	w.resumeQueue()
 }

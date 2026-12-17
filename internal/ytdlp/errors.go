@@ -164,6 +164,14 @@ func videoIsGone(stderr string) bool {
 	return contains(s, "no longer available", "has been removed", "was removed")
 }
 
+// VideoIsGone tells whether yt-dlp said that the video itself is gone.
+//
+// A video that is really gone is not a video that waits for new cookies:
+// it is gone for everybody (Issue #90).
+func VideoIsGone(stderr string) bool {
+	return videoIsGone(stderr)
+}
+
 // classifyOutput maps the output of a failed yt-dlp run to a Kind, with
 // the warnings left out.
 func classifyOutput(stderr string) Kind {
@@ -248,6 +256,18 @@ func NewError(kind Kind, stderr string, err error) *Error {
 		Stderr: truncateStderr(stderr),
 		Err:    err,
 	}
+}
+
+// StderrOf returns what yt-dlp said about a failure, when the failure is
+// a classified one.
+//
+// It is empty for a failure that yt-dlp did not make.
+func StderrOf(err error) string {
+	var yerr *Error
+	if errors.As(err, &yerr) {
+		return yerr.Stderr
+	}
+	return ""
 }
 
 // truncateStderr keeps the end of yt-dlp's output, short enough for a

@@ -397,7 +397,7 @@ func TestStaleCookiesPostponeTheTask(t *testing.T) {
 
 	// The task waits: it is not started again while the cookies are
 	// stale.
-	w.rememberCookieCheck(cookieStale, "cookies 已失效")
+	w.rememberCookieCheck(cookieStale, "cookies 已失效", time.Now())
 	before := ytDLPCalls(t, callsFile)
 	w.resumeQueue()
 	time.Sleep(200 * time.Millisecond)
@@ -515,6 +515,209 @@ func TestTheQueuePicksUpTheWaitingTasks(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("the task was not picked up: it waits for nobody")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// fakeCookiesRefusedYTDLP puts a yt-dlp at the front of PATH that refuses
+// a run that carries the account cookies and succeeds without them.
+//
+// It records what every run was: a run with the cookies is a CALL, a run
+// without them is a GUEST.
+func fakeCookiesRefusedYTDLP(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\n" +
+		"has_cookies=\n" +
+		"for a in \"$@\"; do if [ \"$a\" = \"--cookies\" ]; then has_cookies=1; fi; done\n" +
+		"if [ -n \"$has_cookies\" ]; then\n" +
+		"  printf 'CALL\\n' >> \"$FAKE_YTDLP_CALLS\"\n" +
+		"  echo \"WARNING: [youtube] The provided YouTube account cookies are no longer valid.\" >&2\n" +
+		"  echo \"ERROR: [youtube] dq: Sign in to confirm you're not a bot.\" >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"printf 'GUEST\\n' >> \"$FAKE_YTDLP_CALLS\"\n" +
+		"echo /downloads/Show/ep.mp4\n"
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_YTDLP_CALLS", callsFile)
+	return callsFile
+}
+
+// writeCookieFile writes a cookie file and says when it was written.
+func writeCookieFile(t *testing.T, path string, when time.Time) {
+	t.Helper()
+	content := "# Netscape HTTP Cookie File\n" +
+		".youtube.com\tTRUE\t/\tTRUE\t1799999999\tSID\tlogin-value\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTheVideoIsFetchedAsAGuestWhenTheCookiesAreRefused: a video that
+// anybody may watch is still there for a guest. A session the browser
+// rotated must not keep such a video from being fetched (Issue #90).
+func TestTheVideoIsFetchedAsAGuestWhenTheCookiesAreRefused(t *testing.T) {
+	callsFile := fakeCookiesRefusedYTDLP(t)
+
+	cookies := filepath.Join(t.TempDir(), "cookies.txt")
+	writeCookieFile(t, cookies, time.Now())
+	t.Setenv("YTVAULT_COOKIES_PATH", cookies)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir(), WithCookiesPath(cookies))
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+
+	got, ok := s.GetTask(task.ID)
+	if !ok {
+		t.Fatal("the task is gone")
+	}
+	if got.Status != models.TaskStatusSucceeded {
+		t.Fatalf("the task is %s (%s), want it to be done", got.Status, got.ErrorMessage)
+	}
+	data, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "GUEST") {
+		t.Fatalf("the video was not fetched as a guest: %q", data)
+	}
+}
+
+// TestTheWaitingTaskGoesOnWhenTheCookiesAreExportedAgain: a task that
+// waits for new cookies waits for the file to be replaced, and it does
+// not wait for a check that may never come (Issue #91).
+func TestTheWaitingTaskGoesOnWhenTheCookiesAreExportedAgain(t *testing.T) {
+	fakeRefusedYTDLP(t, true)
+
+	cookies := filepath.Join(t.TempDir(), "cookies.txt")
+	writeCookieFile(t, cookies, time.Now())
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir(), WithCookiesPath(cookies))
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+	got, _ := s.GetTask(task.ID)
+	if got.DeferReason != "cookie_invalid" {
+		t.Fatalf("the defer reason is %q, want %q", got.DeferReason, "cookie_invalid")
+	}
+
+	// The cookies are exported again: the file is replaced.
+	writeCookieFile(t, cookies, time.Now().Add(time.Minute))
+	w.CookiesChanged()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		got, _ = s.GetTask(task.ID)
+		if got.DeferAttempts >= 2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the task was not tried again: it was postponed %d times", got.DeferAttempts)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestTheUserCanReleaseTheTasksThatWaitForTheCookies: the check of the
+// cookies can fail on an exit where the check itself cannot be made, and
+// then nobody can tell the queue that the cookies are good again. A
+// person can (Issue #91).
+func TestTheUserCanReleaseTheTasksThatWaitForTheCookies(t *testing.T) {
+	fakeRefusedYTDLP(t, true)
+
+	cookies := filepath.Join(t.TempDir(), "cookies.txt")
+	writeCookieFile(t, cookies, time.Now())
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir(), WithCookiesPath(cookies))
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+	got, _ := s.GetTask(task.ID)
+	if got.DeferReason != "cookie_invalid" {
+		t.Fatalf("the defer reason is %q, want %q", got.DeferReason, "cookie_invalid")
+	}
+
+	w.AssumeCookiesNew()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		got, _ = s.GetTask(task.ID)
+		if got.DeferAttempts >= 2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the task was not tried again: it was postponed %d times", got.DeferAttempts)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestTheWaitingTaskSurvivesAnUnrelatedWrite: a download that was cut off
+// records the bytes it fetched and moves the task. That must not look
+// like a new postponement: the task still goes on when the cookies are
+// exported again (Issue #91).
+func TestTheWaitingTaskSurvivesAnUnrelatedWrite(t *testing.T) {
+	fakeRefusedYTDLP(t, true)
+
+	cookies := filepath.Join(t.TempDir(), "cookies.txt")
+	writeCookieFile(t, cookies, time.Now())
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir(), WithCookiesPath(cookies))
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+	got, _ := s.GetTask(task.ID)
+	if got.DeferReason != "cookie_invalid" {
+		t.Fatalf("the defer reason is %q, want %q", got.DeferReason, "cookie_invalid")
+	}
+
+	// The cookies are exported again, right after the task was
+	// postponed...
+	writeCookieFile(t, cookies, got.DeferredAt.Add(time.Millisecond))
+	// ...and the task is written to for another reason afterwards.
+	time.Sleep(50 * time.Millisecond)
+	if err := s.SetTaskPartialBytes(task.ID, 1234); err != nil {
+		t.Fatal(err)
+	}
+	w.CookiesChanged()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		got, _ = s.GetTask(task.ID)
+		if got.DeferAttempts >= 2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the task was not tried again: it was postponed %d times", got.DeferAttempts)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

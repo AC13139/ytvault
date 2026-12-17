@@ -36,6 +36,7 @@ type App struct {
 	cookiesMu         sync.Mutex
 	cookiesValid      *bool // nil = not tested
 	cookiesValidMsg   string
+	cookiesFailed     bool // the last check could not be made (Issue #91)
 	cookiesValidAt    time.Time
 	cookiesValidMtime time.Time
 }
@@ -151,6 +152,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/cookies", a.handleCookiesUpload)
 	mux.HandleFunc("DELETE /api/v1/cookies", a.handleCookiesDelete)
 	mux.HandleFunc("POST /api/v1/cookies/validate", a.handleCookiesValidate)
+	mux.HandleFunc("POST /api/v1/cookies/assume-valid", a.handleCookiesAssumeValid)
 	mux.HandleFunc("GET /", a.handleIndex)
 	return withSecurityHeaders(withJSONLogging(a.auth.middleware(mux)))
 }
@@ -1446,7 +1448,14 @@ func (a *App) handleCookiesStatus(w http.ResponseWriter, _ *http.Request) {
 	a.cookiesMu.Lock()
 	cached := a.cookiesValid != nil && time.Since(a.cookiesValidAt) < 5*time.Minute && a.cookiesValidMtime == modTime
 	if cached {
-		resp["valid"] = *a.cookiesValid
+		if a.cookiesFailed {
+			// The check could not be made: the cookies are neither
+			// proven good nor proven bad, so "valid" is not said at
+			// all (Issue #91).
+			resp["failed"] = true
+		} else {
+			resp["valid"] = *a.cookiesValid
+		}
 		resp["validationMessage"] = a.cookiesValidMsg
 		resp["validatedAt"] = a.cookiesValidAt.UTC()
 	}
@@ -1459,6 +1468,12 @@ func (a *App) handleCookiesStatus(w http.ResponseWriter, _ *http.Request) {
 			resp["valid"] = valid
 			resp["validationMessage"] = message
 		}
+	}
+	// The reason the last check could not be made, if it could not. It is
+	// what tells the user that the cookies are not the problem
+	// (Issue #91).
+	if reason := a.worker.CookieCheckError(); reason != "" {
+		resp["checkError"] = reason
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -1537,6 +1552,7 @@ func (a *App) handleCookiesUpload(w http.ResponseWriter, r *http.Request) {
 	// Invalidate cached validation
 	a.cookiesMu.Lock()
 	a.cookiesValid = nil
+	a.cookiesFailed = false
 	a.cookiesMu.Unlock()
 
 	// New cookies may be good ones: the queue is waiting for exactly
@@ -1564,15 +1580,18 @@ func (a *App) handleCookiesDelete(w http.ResponseWriter, _ *http.Request) {
 	os.Remove(a.cookiesPath) // Idempotent — ignore error if file missing
 	a.cookiesMu.Lock()
 	a.cookiesValid = nil
+	a.cookiesFailed = false
 	a.cookiesMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *App) handleCookiesValidate(w http.ResponseWriter, _ *http.Request) {
+func (a *App) handleCookiesValidate(w http.ResponseWriter, r *http.Request) {
 	exists, _, modTime := a.cookiesFileInfo()
 	if !exists {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"valid":   false,
+			"stale":   false,
+			"failed":  false,
 			"message": "No cookies file found",
 		})
 		return
@@ -1582,11 +1601,24 @@ func (a *App) handleCookiesValidate(w http.ResponseWriter, _ *http.Request) {
 	// the button in the view and the queue never contradict each other:
 	// yt-dlp says that the cookies are no longer valid in a warning and
 	// goes on as a guest, so the exit code alone does not tell (Issue #83).
-	verdict := ytdlp.CheckCookieFile(a.cookiesPath)
+	verdict := ytdlp.CheckCookieFile(r.Context(), a.cookiesPath)
+	if r.Context().Err() != nil {
+		// The request was cancelled (the page was reloaded): the check
+		// was cut off, and that is no reason to remember anything about
+		// the cookies (Issue #91).
+		writeJSON(w, http.StatusOK, map[string]any{
+			"stale":   false,
+			"failed":  true,
+			"message": "检查被中断了（请求已取消）。",
+		})
+		return
+	}
 	valid := verdict.Valid
 	msg := verdict.Message
-	if !valid && !verdict.Stale {
-		msg = "cookies 的检查失败了（队列仍按上一次的结果走）。"
+	if verdict.Failed {
+		// The check could not be made. That is not a verdict about the
+		// cookies: the queue keeps what it knew (Issue #91).
+		msg += " 队列仍按上一次的结果走。"
 	}
 	msg += " 这是一次性检查；队列的状态见 GET /api/v1/cookies/status。"
 
@@ -1599,13 +1631,40 @@ func (a *App) handleCookiesValidate(w http.ResponseWriter, _ *http.Request) {
 	a.cookiesMu.Lock()
 	a.cookiesValid = &valid
 	a.cookiesValidMsg = msg
+	a.cookiesFailed = verdict.Failed
 	a.cookiesValidAt = time.Now()
 	a.cookiesValidMtime = modTime
 	a.cookiesMu.Unlock()
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"valid":   valid,
+	resp := map[string]any{
+		"stale":   verdict.Stale,
+		"failed":  verdict.Failed,
 		"message": msg,
+	}
+	if !verdict.Failed {
+		// A check that could not be made says nothing about the cookies,
+		// so "valid" is not said at all: a caller that reads it must not
+		// throw good cookies away over a broken route (Issue #91).
+		resp["valid"] = valid
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleCookiesAssumeValid releases the tasks that wait for new cookies.
+//
+// The check of the cookies can fail on an exit where the check itself
+// cannot be made, and then nobody can tell the queue that the cookies are
+// good again (Issue #91). A person can: this is the way out.
+func (a *App) handleCookiesAssumeValid(w http.ResponseWriter, _ *http.Request) {
+	a.worker.AssumeCookiesNew()
+
+	a.cookiesMu.Lock()
+	a.cookiesValid = nil
+	a.cookiesFailed = false
+	a.cookiesMu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"message": "已放行：等待新 cookies 的任务会再试一次。",
 	})
 }
 
