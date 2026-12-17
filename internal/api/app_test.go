@@ -659,3 +659,45 @@ func TestTheUserCanSayTheCookiesAreNew(t *testing.T) {
 		t.Fatalf("the queue still calls the cookies stale: valid=%v message=%q", valid, message)
 	}
 }
+
+// TestTheIndexPageHasNoFormatArtifacts: the page is built through
+// fmt.Sprintf, so a literal % in its text has to be written %%. An
+// unescaped one swallows the next argument (the auto-refresh script) and
+// breaks the whole page — the right side ends up empty (reported on the
+// page served by :latest after #78, before v1.5.0).
+func TestTheIndexPageHasNoFormatArtifacts(t *testing.T) {
+	app := newTestApp(t)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("index status = %d", w.Code)
+	}
+	page := w.Body.String()
+	if strings.Contains(page, "%!") {
+		// Show the first offending line: the marker carries what was
+		// swallowed.
+		line := ""
+		for _, l := range strings.Split(page, "\n") {
+			if strings.Contains(l, "%!") {
+				line = l
+				break
+			}
+		}
+		if len(line) > 160 {
+			line = line[:160]
+		}
+		t.Fatalf("the page carries a fmt.Sprintf error marker (an unescaped %% in the template?): %s", line)
+	}
+	// Both sides have to be there: the menu and the content it opens.
+	for _, marker := range []string{`id="tab-tasks"`, `<h1 class="page-title">Tasks</h1>`, `id="tab-cookies"`} {
+		if !strings.Contains(page, marker) {
+			t.Fatalf("the page is missing %s", marker)
+		}
+	}
+	// The auto-refresh script has to be in its own slot at the end.
+	if !strings.Contains(page, "ambientPoll") {
+		t.Fatal("the auto-refresh script is missing from the page")
+	}
+}
