@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -720,5 +721,133 @@ func TestTheWaitingTaskSurvivesAnUnrelatedWrite(t *testing.T) {
 			t.Fatalf("the task was not tried again: it was postponed %d times", got.DeferAttempts)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// fakeStallingYTDLP puts a yt-dlp at the front of PATH that writes the
+// given pieces of bytes into the file of the download, one every delay,
+// and then either exits or hangs.
+//
+// A pieces of 0 means that it writes nothing at all.
+func fakeStallingYTDLP(t *testing.T, bits int, delay time.Duration, hang bool) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"out=\"\"\n" +
+		"while [ $# -gt 0 ]; do if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi; shift; done\n" +
+		"d=$(dirname \"$out\")\n" +
+		"mkdir -p \"$d\"\n" +
+		"f=\"$d/x [vid1].mp4.part\"\n"
+	for i := 0; i < bits; i++ {
+		script += "printf '0123456789' >> \"$f\"\n"
+		if delay > 0 {
+			script += "sleep " + fmt.Sprintf("%.3f", delay.Seconds()) + "\n"
+		}
+	}
+	if hang {
+		script += "sleep 30\nexit 0\n"
+	} else {
+		script += "echo /downloads/Show/ep.mp4\nexit 0\n"
+	}
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestTheWatchdogCancelsADownloadThatFetchesNothing: a download that is
+// connected but fetches no byte holds the download slot and nothing else
+// notices. The watchdog cancels it so the task can be tried again
+// (Issue #77).
+func TestTheWatchdogCancelsADownloadThatFetchesNothing(t *testing.T) {
+	fakeStallingYTDLP(t, 0, 0, true)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	w.stallTimeoutOverride = 150 * time.Millisecond
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	start := time.Now()
+	w.execute(context.Background(), task, 1, nil)
+
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("the watchdog did not cancel the stalled download: it took %s", elapsed)
+	}
+	got, ok := s.GetTask(task.ID)
+	if !ok {
+		t.Fatal("the task is gone")
+	}
+	if got.Status != models.TaskStatusFailed {
+		t.Fatalf("the task is %s, want it failed", got.Status)
+	}
+	if got.ErrorCode != "stalled" {
+		t.Fatalf("the error code is %q, want %q", got.ErrorCode, "stalled")
+	}
+	if !strings.Contains(got.ErrorMessage, "进展") {
+		t.Fatalf("the message does not say what happened: %q", got.ErrorMessage)
+	}
+}
+
+// TestTheWatchdogLeavesASlowDownloadAlone: a download that keeps fetching
+// bytes — however slowly — is not stalled and must not be cancelled
+// (Issue #77).
+func TestTheWatchdogLeavesASlowDownloadAlone(t *testing.T) {
+	fakeStallingYTDLP(t, 8, 50*time.Millisecond, false)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	// The timeout is shorter than the whole download, so a watchdog that
+	// only counts the time would cancel it; the bytes keep changing.
+	w.stallTimeoutOverride = 150 * time.Millisecond
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+
+	got, ok := s.GetTask(task.ID)
+	if !ok {
+		t.Fatal("the task is gone")
+	}
+	if got.Status != models.TaskStatusSucceeded {
+		t.Fatalf("the task is %s (%s), want it succeeded: the slow download was cancelled", got.Status, got.ErrorMessage)
+	}
+}
+
+// TestTheWatchdogQueuesTheTaskToContinueFromItsBytes: a stalled download
+// that left bytes on disk is queued to continue from them instead of
+// failing for good (Issue #77, #64).
+func TestTheWatchdogQueuesTheTaskToContinueFromItsBytes(t *testing.T) {
+	fakeStallingYTDLP(t, 1, 0, true)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	w.stallTimeoutOverride = 150 * time.Millisecond
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+
+	got, ok := s.GetTask(task.ID)
+	if !ok {
+		t.Fatal("the task is gone")
+	}
+	if got.Status != models.TaskStatusQueued {
+		t.Fatalf("the task is %s (%s), want it queued to continue", got.Status, got.ErrorMessage)
+	}
+	if !got.Resume {
+		t.Fatal("the task was not queued to resume from its bytes")
+	}
+	if got.PartialBytes <= 0 {
+		t.Fatalf("the bytes of the stalled download were not kept: %d", got.PartialBytes)
 	}
 }

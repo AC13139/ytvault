@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -144,7 +145,22 @@ func withCookieCopy(args []string) ([]string, func()) {
 // has to outlive the process that is writing to it.
 func ytdlpCmd(ctx context.Context, args []string) (*exec.Cmd, func()) {
 	args, cleanup := withCookieCopy(args)
-	return exec.CommandContext(ctx, "yt-dlp", args...), cleanup
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	// yt-dlp starts helpers of its own (ffmpeg, ffprobe, the JavaScript
+	// runtime). Killing it alone leaves them holding the pipes, and Run
+	// keeps waiting for them: a cancelled download — the user stopped it,
+	// or the watchdog did — would not return until they finish. The whole
+	// process group goes, and WaitDelay bounds the wait for anything that
+	// escapes it (Issue #77).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 2 * time.Second
+	return cmd, cleanup
 }
 
 // baseArgs returns common yt-dlp arguments (JS runtime, cookies).

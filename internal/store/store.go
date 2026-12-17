@@ -1369,6 +1369,20 @@ const (
 	MaxBotCheckRetriesLimit = 10
 )
 
+// Bounds of the watchdog of a stalled download (Issue #77).
+const (
+	// DefaultStallTimeoutMinutes is how long the watchdog waited before
+	// the setting existed.
+	DefaultStallTimeoutMinutes = 10
+	// MinStallTimeoutMinutes is the shortest wait the settings page
+	// offers: a shorter one would cancel a download that is still
+	// fetching its player response.
+	MinStallTimeoutMinutes = 1
+	// MaxStallTimeoutMinutes is the longest wait: a download that holds
+	// the slot for two hours without a byte is not going to finish.
+	MaxStallTimeoutMinutes = 120
+)
+
 // Folder naming presets (yt-dlp output template fragments)
 var FolderPresets = map[string]string{
 	"channel":       "%(uploader,channel,id)s",
@@ -1436,6 +1450,7 @@ func (s *Store) GetConfig() models.Config {
 			DownloadIntervalSeconds: DefaultDownloadIntervalSeconds,
 			MaxResumeTimes:          DefaultMaxResumeTimes,
 			MaxBotCheckRetries:      DefaultMaxBotCheckRetries,
+			StallTimeoutMinutes:     DefaultStallTimeoutMinutes,
 		}
 		c.Series = defaultSeriesSettings()
 		return c
@@ -1481,6 +1496,14 @@ func (s *Store) GetConfig() models.Config {
 	}
 	if c.MaxBotCheckRetries > MaxBotCheckRetriesLimit {
 		c.MaxBotCheckRetries = MaxBotCheckRetriesLimit
+	}
+	// A stored config without the stall timeout keeps the wait the
+	// watchdog used before the setting existed (Issue #77).
+	if c.StallTimeoutMinutes <= 0 {
+		c.StallTimeoutMinutes = DefaultStallTimeoutMinutes
+	}
+	if c.StallTimeoutMinutes > MaxStallTimeoutMinutes {
+		c.StallTimeoutMinutes = MaxStallTimeoutMinutes
 	}
 	c.Series = applySeriesDefaults(c.Series)
 	return c
@@ -1550,6 +1573,14 @@ func (s *Store) UpdateConfig(cfg models.Config) error {
 	}
 	if cfg.MaxBotCheckRetries > MaxBotCheckRetriesLimit {
 		cfg.MaxBotCheckRetries = MaxBotCheckRetriesLimit
+	}
+	// The stall timeout is clamped here as well as on read, so the file
+	// holds the value the watchdog will actually use (Issue #77).
+	if cfg.StallTimeoutMinutes <= 0 {
+		cfg.StallTimeoutMinutes = DefaultStallTimeoutMinutes
+	}
+	if cfg.StallTimeoutMinutes > MaxStallTimeoutMinutes {
+		cfg.StallTimeoutMinutes = MaxStallTimeoutMinutes
 	}
 	s.state.Config = &cfg
 	return s.saveLocked()

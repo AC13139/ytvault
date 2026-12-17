@@ -78,6 +78,9 @@ type Worker struct {
 	// cookieOKAt is when a check last found the account cookies working.
 	// A task that was postponed before that moment may run (Issue #91).
 	cookieOKAt time.Time
+	// stallTimeoutOverride overrides the setting the watchdog reads. It
+	// is set by tests; a zero value uses the setting (Issue #77).
+	stallTimeoutOverride time.Duration
 	// checkRunning tells whether a check of the cookies is running, and
 	// checkPending whether another one is wanted (Issue #75).
 	checkRunning bool
@@ -709,14 +712,16 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	if !task.Resume {
 		w.removeVideoPartials(item.VideoID)
 	}
-	filePath, err := ytdlp.Download(ctx, item.URL, w.downloadDir, tmpl, cfg.VideoFormat)
+	filePath, err := w.downloadWatched(ctx, task, func(c context.Context) (string, error) {
+		return ytdlp.Download(c, item.URL, w.downloadDir, tmpl, cfg.VideoFormat)
+	})
 	if err != nil && isCookieInvalid(err) {
 		// The account cookies were refused. A video that anybody may
 		// watch is still there for a guest, so the download is tried
 		// once without them before the task waits for a new export
 		// (Issue #90).
 		w.noteCookieInvalid()
-		filePath, err = w.downloadAsGuest(ctx, item, tmpl, cfg.VideoFormat)
+		filePath, err = w.downloadAsGuest(ctx, task, item, tmpl, cfg.VideoFormat)
 	}
 	if err != nil {
 		dlErr := fmt.Errorf("download %s: %w", item.URL, err)
@@ -745,8 +750,10 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 // The failure that is reported is the one of the guest attempt, except
 // when the guest is refused the video as well: then the account is what
 // is missing, and the task waits for new cookies.
-func (w *Worker) downloadAsGuest(ctx context.Context, item models.MediaItem, tmpl, format string) (string, error) {
-	path, err := ytdlp.DownloadGuest(ctx, item.URL, w.downloadDir, tmpl, format)
+func (w *Worker) downloadAsGuest(ctx context.Context, task models.Task, item models.MediaItem, tmpl, format string) (string, error) {
+	path, err := w.downloadWatched(ctx, task, func(c context.Context) (string, error) {
+		return ytdlp.DownloadGuest(c, item.URL, w.downloadDir, tmpl, format)
+	})
 	if err == nil {
 		log.Printf("worker: the video was fetched as a guest; the account cookies were refused")
 		return path, nil
@@ -829,6 +836,9 @@ func downloadPoster(url, destPath string) error {
 // session that was rate-limited: the first needs no action, the second
 // clears by itself and the queue should wait (Issue #6).
 func failureCode(err error) string {
+	if errors.Is(err, errStalledDownload) {
+		return "stalled"
+	}
 	var yerr *ytdlp.Error
 	if errors.As(err, &yerr) {
 		switch yerr.Kind {
