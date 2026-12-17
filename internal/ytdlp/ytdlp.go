@@ -809,6 +809,49 @@ func CheckCookies(cookiesFile string) (valid bool, output string) {
 	return ok, out
 }
 
+// CookieVerdict is what one check of the account cookies found.
+//
+// It is the one answer for a cookie file: the button in the view and the
+// queue must never disagree about the same file (Issue #83).
+type CookieVerdict struct {
+	// Valid says that the cookies still work.
+	Valid bool
+	// Stale says that the browser rotated them: yt-dlp says so in a
+	// warning and carries on as a guest.
+	Stale bool
+	// Message is the sentence for the view.
+	Message string
+	// Output is what yt-dlp said, so that a caller can classify it.
+	Output string
+}
+
+// CheckCookieFile checks the account cookies once and says what it found.
+//
+// The check is the same one the worker does before it hands a video to
+// yt-dlp, so the two never contradict each other (Issue #83).
+func CheckCookieFile(cookiesFile string) CookieVerdict {
+	valid, out := CheckCookies(cookiesFile)
+	switch {
+	case CookieInvalid(out):
+		return CookieVerdict{
+			Stale:   true,
+			Message: "cookies 已失效（浏览器把它们轮转了），请重新导出 cookies。",
+			Output:  out,
+		}
+	case valid:
+		return CookieVerdict{
+			Valid:   true,
+			Message: "cookies 有效。",
+			Output:  out,
+		}
+	default:
+		return CookieVerdict{
+			Message: "cookies 的检查失败了。",
+			Output:  out,
+		}
+	}
+}
+
 // validateCookies runs the check and returns whether it worked, what
 // yt-dlp said, and the failure when there was one.
 func validateCookies(cookiesFile string) (bool, string, error) {

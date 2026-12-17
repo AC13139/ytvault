@@ -58,22 +58,16 @@ type Worker struct {
 	// happened (Issue #76).
 	botCheckUntil   time.Time
 	botCheckStrikes int
-	// cookieUntil is when the queue looks at the account cookies again
-	// after they turned out to be invalid, and cookiePauseSince is when
-	// the queue started waiting for them (Issue #75).
-	cookieUntil      time.Time
-	cookieStrikes    int
-	cookiePauseSince time.Time
 	// cookiesPath is the file the account cookies are in. Without it the
 	// queue cannot check them (Issue #75).
 	cookiesPath string
 	// lastCookieCheck is when the cookies were checked the last time.
 	lastCookieCheck time.Time
-	// cookieCheckKnown tells whether the cookies were checked at all,
-	// and cookieCheckValid what the check found (Issue #75).
-	cookieCheckKnown bool
-	cookieCheckValid bool
-	cookieCheckMsg   string
+	// cookieState is what the last check of the account cookies found
+	// (Issue #75).
+	cookieState cookieState
+	// cookieCheckMsg is what that check said.
+	cookieCheckMsg string
 	// checkRunning tells whether a check of the cookies is running, and
 	// checkPending whether another one is wanted (Issue #75).
 	checkRunning bool
@@ -128,10 +122,13 @@ func New(s *store.Store, downloadDir string, opts ...Option) *Worker {
 //
 // The tasks that continue a download are put at the front of the queue, so
 // they do not wait behind the tasks that were queued after them.
+//
+// The tasks that wait for new cookies are not picked up here: they wait
+// for a check that says whether the cookies work, so that a restart does
+// not spend an attempt of theirs (Issue #85).
 func (w *Worker) DispatchQueuedDownloads() int {
-	tasks := w.store.ListQueuedDownloadTasks()
 	started := 0
-	for _, t := range tasks {
+	for _, t := range w.runnableTasks() {
 		if _, err := w.StartTask(t.ID); err != nil {
 			log.Printf("worker: could not pick up the queued task %s: %v", t.ID, err)
 			continue
@@ -437,7 +434,7 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64, re
 			log.Printf("worker: could not record the partial download of task %s: %v", task.ID, err)
 		}
 		// A failure that clears by itself is waited out instead of being
-		// given up on: the queue pauses, and the task is tried again
+		// given up on: the task waits in the queue and is tried again
 		// when the session has cooled down (Issue #75, #76).
 		if reason, ok := deferrableFailure(code); ok {
 			until := w.noteFailure(reason)
@@ -445,18 +442,22 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64, re
 				message := deferMessage(reason, until, task.DeferAttempts+1, w.maxDeferAttempts())
 				var retryAt *time.Time
 				if reason != PauseCookieInvalid {
-					// The cookies are waited for as long as they
-					// stay invalid, and only a person can end
-					// that wait (Issue #75).
+					// The task is tried again when the session has
+					// cooled down.
 					moment := until
 					retryAt = &moment
 				}
+				// The cookies are waited for as long as they stay
+				// invalid, and only a person can end that wait: the
+				// task waits with no moment to count down to
+				// (Issue #85).
 				w.deferTask(task, reason, message, retryAt, true)
 				return
 			}
 			// The task has used up its postponements: it fails for
-			// good, but the queue still stays away from the session
-			// that refused it.
+			// good. The queue stays away from the session that
+			// refused it; the cookies are not such a session, and
+			// the queue goes on with the other tasks (Issue #85).
 		}
 		// A download that was cut off mid-transfer keeps what it
 		// fetched. The task goes back into the queue and continues from

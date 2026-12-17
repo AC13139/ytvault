@@ -1,15 +1,19 @@
 package worker
 
-// The pauses of the download queue (Issue #75, #76).
+// The pauses of the download queue (Issue #75, #76, #85).
 //
-// Two things stop the queue, and both of them clear by themselves:
+// One thing stops the queue, and it clears by itself:
 //
 //   - YouTube refuses the session as a bot. The block lasts a few
 //     minutes, and the videos that failed during it often go through
 //     after it (Issue #76).
-//   - The account cookies the browser rotated are no longer accepted.
-//     Only a new export fixes that, and every request with the old
-//     cookies is refused (Issue #75).
+//
+// The account cookies the browser rotated are a different thing: they do
+// not stop the queue. yt-dlp goes on as a guest when it cannot use them,
+// and the downloads that go through as a guest are the majority — a queue
+// that stops for the cookies stops for nothing (Issue #85). A task that
+// could not be fetched waits for new cookies instead, and the queue goes
+// on with the other tasks.
 //
 // A task that runs into either of them is not given up on: it waits in the
 // queue, with the reason on it, and is tried again when the session has
@@ -26,6 +30,23 @@ import (
 	"ytvault/internal/ytdlp"
 )
 
+// cookieState is what the last check of the account cookies found.
+//
+// The states are kept apart because they mean different things to the
+// queue: a task that waits for the cookies is only let go when a check
+// says that they work (Issue #83, #85).
+type cookieState int
+
+const (
+	// cookieUnknown means that no check was made yet, or that the last
+	// check failed without saying anything about the cookies.
+	cookieUnknown cookieState = iota
+	// cookieOK means that the cookies still work.
+	cookieOK
+	// cookieStale means that the browser rotated them.
+	cookieStale
+)
+
 // PauseReason says why the download queue is paused.
 type PauseReason string
 
@@ -36,8 +57,9 @@ const (
 	PauseRateLimit PauseReason = "rate_limited"
 	// PauseBotCheck is YouTube refusing the session as a bot (Issue #76).
 	PauseBotCheck PauseReason = "bot_check"
-	// PauseCookieInvalid is the account cookies no longer being accepted
-	// (Issue #75).
+	// PauseCookieInvalid is not a pause of the queue: it is the reason a
+	// task waits for new cookies. The queue goes on with the other tasks
+	// (Issue #85).
 	PauseCookieInvalid PauseReason = "cookie_invalid"
 )
 
@@ -48,19 +70,15 @@ const (
 	// short and grows with every hit (Issue #76).
 	botCheckCooldown    = 5 * time.Minute
 	botCheckCooldownMax = 15 * time.Minute
-	// cookieCooldown is how long the queue waits before it looks at the
-	// cookies again, and cookieCooldownMax the longest wait (Issue #75).
-	cookieCooldown    = 5 * time.Minute
-	cookieCooldownMax = 30 * time.Minute
-	// cookiePauseGiveUp is how long the queue waits for cookies that stay
-	// invalid before it tries the downloads anyway. A queue that waits
-	// for ever is a queue that never runs.
-	cookiePauseGiveUp = time.Hour
 	// cookieCheckInterval is the smallest gap between two checks of the
 	// account cookies. Every check is one request to YouTube, and a
 	// session that is talked to too often is a session that gets limited
 	// (Issue #28, #75).
 	cookieCheckInterval = 30 * time.Minute
+	// cookieCheckRetry is the gap after a check that failed for a reason
+	// of its own: the cookies may well work, and the tasks that wait for
+	// them should not wait long for the answer (Issue #85).
+	cookieCheckRetry = 5 * time.Minute
 	// watchInterval is how often the worker looks at the state of the
 	// session.
 	watchInterval = 30 * time.Second
@@ -68,18 +86,14 @@ const (
 
 // QueuePause reports why the download queue is paused and until when.
 //
-// The cookies come first: while they are invalid, every request is refused,
-// so a queue that goes on talking to YouTube only makes the session
-// worse. A rate limit outlasts a bot check, and it is the pause that is
-// waited out (Issue #28, #75, #76).
+// A rate limit outlasts a bot check, and it is the pause that is waited
+// out (Issue #28, #76). The cookies are not a pause of the queue: a
+// download may go through as a guest, and the queue that stops for the
+// cookies stops for nothing (Issue #85).
 func (w *Worker) QueuePause() (PauseReason, time.Time, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	now := time.Now()
-
-	if !w.cookiePauseSince.IsZero() && now.Sub(w.cookiePauseSince) <= cookiePauseGiveUp {
-		return PauseCookieInvalid, w.cookieUntil, true
-	}
 
 	reason := PauseNone
 	var until time.Time
@@ -104,9 +118,17 @@ type PauseInfo struct {
 }
 
 // Pause reports the pause of the queue, if there is one.
+//
+// The queue is paused when YouTube refuses the session. It is also
+// waiting, without being paused, when every task that waits is waiting
+// for new cookies: nothing can run then, and the view has to say so
+// (Issue #85).
 func (w *Worker) Pause() (PauseInfo, bool) {
 	reason, until, paused := w.QueuePause()
 	if !paused {
+		if w.waitingForCookies() {
+			return PauseInfo{Reason: PauseCookieInvalid}, true
+		}
 		return PauseInfo{}, false
 	}
 	// A moment that has passed is no moment to count down to: the queue
@@ -116,6 +138,29 @@ func (w *Worker) Pause() (PauseInfo, bool) {
 		until = time.Now()
 	}
 	return PauseInfo{Reason: reason, Until: until}, true
+}
+
+// waitingForCookies tells whether the queue has nothing to do but wait for
+// new cookies.
+//
+// It is the case when the cookies are known to be stale, every task that
+// waits is waiting for them, and nothing runs: the queue is not stopped,
+// but it cannot go on either, and the view has to say that (Issue #85).
+func (w *Worker) waitingForCookies() bool {
+	if !w.cookiesStale() {
+		return false
+	}
+	tasks := w.store.ListQueuedDownloadTasks()
+	if len(tasks) == 0 {
+		return false
+	}
+	for _, t := range tasks {
+		if t.DeferReason != string(PauseCookieInvalid) {
+			return false
+		}
+	}
+	// A download that waits for its slot is work that is on its way.
+	return len(w.DispatchedTasks()) == 0
 }
 
 // noteBotCheck records that YouTube refused the session and says until
@@ -143,51 +188,15 @@ func (w *Worker) noteBotCheck() time.Time {
 	return until
 }
 
-// noteCookieInvalid records that the account cookies are no longer valid
-// and says until when the queue looks at them again.
+// noteCookieInvalid records that the account cookies are no longer valid.
 //
-// The queue does not talk to YouTube while it waits: a request with cookies
-// that YouTube rejects is a request that is refused (Issue #75).
-func (w *Worker) noteCookieInvalid() time.Time {
-	w.mu.Lock()
-	w.cookieStrikes++
-	pause := cookieCooldown
-	for i := 1; i < w.cookieStrikes && pause < cookieCooldownMax; i++ {
-		pause *= 2
-	}
-	if pause > cookieCooldownMax {
-		pause = cookieCooldownMax
-	}
-	if w.cookiePauseSince.IsZero() {
-		w.cookiePauseSince = time.Now()
-	}
-	w.cookieUntil = time.Now().Add(pause)
-	until := w.cookieUntil
-	w.mu.Unlock()
-
-	log.Printf("worker: the account cookies are no longer valid; the queue waits for new cookies (until %s)",
-		until.Format("2006-01-02 15:04:05"))
+// The queue does not stop for it: yt-dlp goes on as a guest, and the
+// downloads that go through as a guest are the majority. The task that
+// could not be fetched waits for new cookies instead (Issue #85).
+func (w *Worker) noteCookieInvalid() {
+	log.Printf("worker: the account cookies are no longer valid")
+	w.rememberCookieCheck(cookieStale, "cookies 已失效（浏览器把它们轮转了），请重新导出 cookies。")
 	w.StartWatcher()
-	return until
-}
-
-// liftPause ends a pause of the queue.
-//
-// The strikes are not cleared: a session that is refused again and again
-// has to wait longer every time. They are cleared when a download goes
-// through, because then the session works again (Issue #76).
-func (w *Worker) liftPause(reason PauseReason) {
-	w.mu.Lock()
-	switch reason {
-	case PauseRateLimit:
-		w.rateLimitUntil = time.Time{}
-	case PauseBotCheck:
-		w.botCheckUntil = time.Time{}
-	case PauseCookieInvalid:
-		w.cookieUntil = time.Time{}
-		w.cookiePauseSince = time.Time{}
-	}
-	w.mu.Unlock()
 }
 
 // liftExpiredPause ends a pause that is over, and reports whether there was
@@ -208,13 +217,6 @@ func (w *Worker) liftExpiredPause() bool {
 		w.botCheckUntil = time.Time{}
 		expired = true
 	}
-	// The cookies are waited for as long as they stay invalid, and the
-	// queue gives up waiting for them after a while (Issue #75).
-	if !w.cookiePauseSince.IsZero() && now.Sub(w.cookiePauseSince) > cookiePauseGiveUp {
-		w.cookieUntil = time.Time{}
-		w.cookiePauseSince = time.Time{}
-		expired = true
-	}
 	w.mu.Unlock()
 	return expired
 }
@@ -224,7 +226,6 @@ func (w *Worker) liftExpiredPause() bool {
 func (w *Worker) noteDownloadSucceeded() {
 	w.mu.Lock()
 	w.botCheckStrikes = 0
-	w.cookieStrikes = 0
 	w.mu.Unlock()
 }
 
@@ -235,7 +236,10 @@ func (w *Worker) noteFailure(reason PauseReason) time.Time {
 	case PauseBotCheck:
 		return w.noteBotCheck()
 	case PauseCookieInvalid:
-		return w.noteCookieInvalid()
+		// The cookies are stale. The queue does not stop for that — a
+		// download may go through as a guest — but the task that could
+		// not waits for new cookies (Issue #85).
+		w.noteCookieInvalid()
 	}
 	return time.Time{}
 }
@@ -247,7 +251,7 @@ func deferMessage(reason PauseReason, until time.Time, attempt, max int) string 
 	case PauseBotCheck:
 		return fmt.Sprintf("因机器人检测被推迟，将在 %s 重试（第 %d/%d 次）。", until.Format("15:04"), attempt, max)
 	case PauseCookieInvalid:
-		return fmt.Sprintf("cookies 已失效，请重新导出 cookies 后重试（第 %d/%d 次）。", attempt, max)
+		return fmt.Sprintf("cookies 已失效，这个任务在等新的 cookies（重新导出后会自动继续，第 %d/%d 次）。", attempt, max)
 	}
 	return pauseMessage(reason, until)
 }
@@ -306,7 +310,7 @@ func (w *Worker) deferTask(task models.Task, reason PauseReason, message string,
 		}
 		return
 	}
-	log.Printf("worker: task %s is postponed until the session has cooled down: %s", task.ID, message)
+	log.Printf("worker: task %s is postponed: %s", task.ID, message)
 }
 
 // deferForPause postpones a task because the queue is paused.
@@ -314,15 +318,8 @@ func (w *Worker) deferTask(task models.Task, reason PauseReason, message string,
 // The task did not fail: it was not even tried. It waits its turn like any
 // other queued task, and it says why (Issue #75, #76).
 func (w *Worker) deferForPause(task models.Task, reason PauseReason, until time.Time) {
-	var retryAt *time.Time
-	if reason != PauseCookieInvalid {
-		// The cookies are waited for as long as they stay invalid, and
-		// only a person can end that wait, so there is no moment to
-		// count down to (Issue #75).
-		moment := until
-		retryAt = &moment
-	}
-	w.deferTask(task, reason, pauseMessage(reason, until), retryAt, false)
+	moment := until
+	w.deferTask(task, reason, pauseMessage(reason, until), &moment, false)
 }
 
 // pauseMessage is what the view says about a task that waits for the
@@ -331,15 +328,17 @@ func pauseMessage(reason PauseReason, until time.Time) string {
 	switch reason {
 	case PauseBotCheck:
 		return fmt.Sprintf("因机器人检测被推迟，将在 %s 重试。", until.Format("15:04"))
-	case PauseCookieInvalid:
-		return "cookies 已失效，请重新导出 cookies 后重试；队列会先停下来等新的 cookies。"
 	case PauseRateLimit:
 		return fmt.Sprintf("YouTube 限流了这次会话，队列已暂停，%s 之后再继续。", until.Format("15:04"))
 	}
 	return "队列已暂停，稍后继续。"
 }
 
-// resumeQueue starts the tasks that waited for the session to cool down.
+// resumeQueue starts the tasks that can run now.
+//
+// It is the way the queue keeps itself fed: a task that was postponed, that
+// was re-queued or that waited for a moment to come is started again as
+// soon as it can run (Issue #87).
 //
 // The queue is only resumed when nothing holds it any more: a rate limit
 // that is still running keeps the tasks waiting (Issue #28).
@@ -347,14 +346,59 @@ func (w *Worker) resumeQueue() {
 	if _, _, paused := w.QueuePause(); paused {
 		return
 	}
-	for _, t := range w.store.ListQueuedDownloadTasks() {
+	for _, t := range w.runnableTasks() {
 		if w.IsDispatched(t.ID) {
 			continue
 		}
 		if _, err := w.StartTask(t.ID); err != nil {
-			log.Printf("worker: could not start the postponed task %s: %v", t.ID, err)
+			log.Printf("worker: could not start the waiting task %s: %v", t.ID, err)
 		}
 	}
+}
+
+// runnableTasks returns the queued download tasks that can run now.
+//
+// A task that waits for new cookies waits for a person: only a new export
+// ends that wait, so it is left alone until a check says that the cookies
+// work (Issue #85).
+//
+// A task that waits for a session that has cooled down is not held back
+// here: the cooldown is the pause of the queue, and the queue is only
+// asked for tasks when it is not paused (Issue #76).
+func (w *Worker) runnableTasks() []models.Task {
+	cookiesWork := w.cookiesWork()
+	var out []models.Task
+	for _, t := range w.store.ListQueuedDownloadTasks() {
+		if t.DeferReason == string(PauseCookieInvalid) && !cookiesWork {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// cookiesWork tells whether a check of the account cookies found them
+// working.
+//
+// A task that waits for the cookies is only let go on such an answer: a
+// check that failed says nothing about the cookies, and letting the task
+// go would spend one of its attempts on a guess (Issue #85).
+//
+// It is the answer of the check, not a promise: a cookie file that goes
+// bad after the check is found out by the next download, and the task that
+// fails then waits for new cookies (Issue #85).
+func (w *Worker) cookiesWork() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cookieState == cookieOK
+}
+
+// cookiesStale tells whether a check of the account cookies found them
+// rotated.
+func (w *Worker) cookiesStale() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cookieState == cookieStale
 }
 
 // ── The watcher ───────────────────────────────────────────────────────────────
@@ -412,22 +456,18 @@ func (w *Worker) watch(stop chan struct{}) {
 
 // tick does the periodic work of the watcher.
 func (w *Worker) tick() {
-	reason, _, paused := w.QueuePause()
-	if paused {
-		if reason == PauseCookieInvalid {
-			// The cookies are what the queue waits for. They are
-			// checked again, and the queue resumes as soon as they
-			// work (Issue #75).
-			w.checkCookies()
-		}
+	if _, _, paused := w.QueuePause(); paused {
+		// The session is refused: the tasks wait for the cooldown to be
+		// over (Issue #28, #76).
 		return
 	}
 	// A pause that is over: the tasks that waited for it are started
 	// again (Issue #28, #76).
-	if w.liftExpiredPause() {
-		w.resumeQueue()
-		return
-	}
+	w.liftExpiredPause()
+	// The queue runs: the tasks that wait in it are picked up. A task
+	// that was postponed, re-queued or that waited for a moment to come
+	// is not left waiting for nobody (Issue #87).
+	w.resumeQueue()
 	// The cookies are checked now and then, so that invalid cookies are
 	// found before a download is refused because of them (Issue #75).
 	if w.cookieCheckDue() {
@@ -437,6 +477,10 @@ func (w *Worker) tick() {
 
 // queueBusy reports whether there is work waiting: a download in the queue
 // or one that runs.
+//
+// A task that waits for new cookies counts: the check is what tells that
+// the cookies work again, and the file may also have been replaced
+// outside the app (Issue #85).
 func (w *Worker) queueBusy() bool {
 	for _, t := range w.store.ListTasks() {
 		if t.Type != "download" {
@@ -467,8 +511,7 @@ func (w *Worker) cookieCheckDue() bool {
 // checkCookies asks yt-dlp whether the account cookies still work.
 //
 // The check costs one request to YouTube, so it only runs when it is worth
-// it: when a download is waiting, and while the queue waits for the cookies
-// (Issue #75).
+// it: when a download is waiting (Issue #75).
 //
 // Only one check runs at a time. A second one would talk to YouTube twice
 // for the same answer, and the two would race over the cookie file.
@@ -512,36 +555,46 @@ func (w *Worker) checkCookies() {
 		}
 	}()
 
-	valid, out := ytdlp.CheckCookies(path)
+	// The verdict is the one the view gets, so that the button in the
+	// view and the queue never disagree about the same file (Issue #83).
+	verdict := ytdlp.CheckCookieFile(path)
 	switch {
-	case ytdlp.CookieInvalid(out):
+	case verdict.Stale:
 		// The cookies are stale, even when the check itself got
 		// through: the browser rotated them and yt-dlp says so.
 		log.Printf("worker: the account cookies are no longer valid")
-		w.rememberCookieCheck(false, "cookies 已失效（浏览器把它们轮转了），请重新导出 cookies。")
-		w.noteCookieInvalid()
-	case !valid && ytdlp.Classify(out) == ytdlp.KindBotCheck:
+		w.rememberCookieCheck(cookieStale, verdict.Message)
+	case !verdict.Valid && ytdlp.Classify(verdict.Output) == ytdlp.KindBotCheck:
 		log.Printf("worker: youtube refused the session while the cookies were checked")
-		w.rememberCookieCheck(false, "YouTube 拒绝了这次检查（机器人检测）。")
+		// The session was refused, not the cookies: what the last
+		// check said about them stands.
 		w.noteBotCheck()
-	case !valid:
+	case !verdict.Valid:
 		log.Printf("worker: the cookie check failed for another reason")
-		w.rememberCookieCheck(false, "cookies 的检查失败了。")
+		// The check failed, not the cookies: what the last check said
+		// about them stands. A guess would spend an attempt of a task
+		// that waits for the cookies (Issue #85).
+		//
+		// The next check comes sooner: the answer may be one request
+		// away, and a task that waits for the cookies should not wait
+		// long for it.
+		w.mu.Lock()
+		w.lastCookieCheck = time.Now().Add(-cookieCheckInterval + cookieCheckRetry)
+		w.mu.Unlock()
 	default:
 		log.Printf("worker: the account cookies are valid")
-		w.rememberCookieCheck(true, "cookies 有效。")
-		// The cookies work again: the queue may go on.
-		w.liftPause(PauseCookieInvalid)
+		w.rememberCookieCheck(cookieOK, verdict.Message)
+		// The cookies work again: the tasks that waited for them may
+		// run (Issue #85).
 		w.resumeQueue()
 	}
 }
 
 // rememberCookieCheck keeps what the last check of the cookies found, so
 // that the view can say it without checking again (Issue #75).
-func (w *Worker) rememberCookieCheck(valid bool, message string) {
+func (w *Worker) rememberCookieCheck(state cookieState, message string) {
 	w.mu.Lock()
-	w.cookieCheckKnown = true
-	w.cookieCheckValid = valid
+	w.cookieState = state
 	w.cookieCheckMsg = message
 	w.mu.Unlock()
 }
@@ -551,7 +604,33 @@ func (w *Worker) rememberCookieCheck(valid bool, message string) {
 func (w *Worker) CookieStatus() (valid bool, known bool, message string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.cookieCheckValid, w.cookieCheckKnown, w.cookieCheckMsg
+	switch w.cookieState {
+	case cookieOK:
+		return true, true, w.cookieCheckMsg
+	case cookieStale:
+		return false, true, w.cookieCheckMsg
+	default:
+		return false, false, w.cookieCheckMsg
+	}
+}
+
+// CookieVerdictFound tells the worker what a check of the cookies found.
+//
+// It is how the button in the view and the queue end up with the same
+// answer about the same file (Issue #83).
+//
+// A check that failed says nothing about the cookies, so it changes
+// nothing: the verdict of the last check stands (Issue #85).
+func (w *Worker) CookieVerdictFound(v ytdlp.CookieVerdict) {
+	switch {
+	case v.Stale:
+		w.rememberCookieCheck(cookieStale, v.Message)
+	case v.Valid:
+		w.rememberCookieCheck(cookieOK, v.Message)
+		// The cookies work again: the tasks that waited for them may
+		// run (Issue #85).
+		w.resumeQueue()
+	}
 }
 
 // CookiesChanged tells the worker that the cookies file has been replaced,
@@ -559,8 +638,7 @@ func (w *Worker) CookieStatus() (valid bool, known bool, message string) {
 func (w *Worker) CookiesChanged() {
 	w.mu.Lock()
 	// The verdict of the last check is about the old file.
-	w.cookieCheckKnown = false
-	w.cookieCheckValid = false
+	w.cookieState = cookieUnknown
 	w.cookieCheckMsg = ""
 	// The check runs right away instead of waiting for the next tick.
 	w.checkPending = true

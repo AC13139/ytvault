@@ -1578,12 +1578,22 @@ func (a *App) handleCookiesValidate(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
-	err := ytdlp.ValidateCookies(a.cookiesPath)
-	valid := err == nil
-	msg := "Cookies are valid — YouTube authentication successful"
-	if !valid {
-		msg = err.Error()
+	// The verdict is the one the worker gives for the same file, so that
+	// the button in the view and the queue never contradict each other:
+	// yt-dlp says that the cookies are no longer valid in a warning and
+	// goes on as a guest, so the exit code alone does not tell (Issue #83).
+	verdict := ytdlp.CheckCookieFile(a.cookiesPath)
+	valid := verdict.Valid
+	msg := verdict.Message
+	if !valid && !verdict.Stale {
+		msg = "cookies 的检查失败了（队列仍按上一次的结果走）。"
 	}
+	msg += " 这是一次性检查；队列的状态见 GET /api/v1/cookies/status。"
+
+	// The worker hears the verdict too, so that the queue and the view
+	// say the same thing about the same file (Issue #83). A check that
+	// failed says nothing about the cookies, so it changes nothing.
+	a.worker.CookieVerdictFound(verdict)
 
 	// Cache the result
 	a.cookiesMu.Lock()

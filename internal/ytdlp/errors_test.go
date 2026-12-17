@@ -245,8 +245,25 @@ func TestClassifyNamesTheStaleCookies(t *testing.T) {
 // whatever the cookies say (Issue #75).
 func TestClassifyKeepsTheOwnReasonOfTheFailure(t *testing.T) {
 	stderr := "WARNING: [youtube] The provided YouTube account cookies are no longer valid.\n" +
-		"ERROR: [youtube] dq: Video unavailable. This video is private."
+		"ERROR: [youtube] dq: Video unavailable. This video is no longer available."
 	if got := Classify(stderr); got != KindUnavail {
+		t.Fatalf("Classify = %q, want %q", got, KindUnavail)
+	}
+}
+
+// TestClassifyNamesTheStaleCookiesBehindAMembersOnlyVideo: a members-only
+// video is said to the session that asks, not to the video. A dead session
+// is told the same thing about a video it may watch, and the video would
+// be skipped for good (Issue #84).
+func TestClassifyNamesTheStaleCookiesBehindAMembersOnlyVideo(t *testing.T) {
+	stderr := "WARNING: [youtube] The provided YouTube account cookies are no longer valid.\n" +
+		"ERROR: [youtube] DMVhp8gMpGw: This video is available to this channel's members on level: 核心会员 (or any higher level). Join this channel to get access to members-only content and other exclusive perks."
+	if got := Classify(stderr); got != KindCookieInvalid {
+		t.Fatalf("Classify = %q, want %q", got, KindCookieInvalid)
+	}
+	// Without the warning the video is what it says it is.
+	withoutWarning := "ERROR: [youtube] DMVhp8gMpGw: This video is available to this channel's members on level: 核心会员 (or any higher level). Join this channel to get access to members-only content and other exclusive perks."
+	if got := Classify(withoutWarning); got != KindUnavail {
 		t.Fatalf("Classify = %q, want %q", got, KindUnavail)
 	}
 }
