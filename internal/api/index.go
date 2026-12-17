@@ -1624,7 +1624,7 @@ tr[data-status="queued"] td{opacity:0.6}
           <option value="100">100 attempts</option>
         </select>
       </div>
-      <p class="src-meta" style="margin:6px 0 0 0">The interval is multiplied by 2 when more than 5% of the recent download attempts failed, and by 4 above 30%. Rate limits, bot checks and stale cookies stay out of the window — they have their own pauses. The state lives in memory and starts fresh after a restart.</p>
+      <p class="src-meta" style="margin:6px 0 0 0">The interval is multiplied by 2 when more than 5%% of the recent download attempts failed, and by 4 above 30%%. Rate limits, bot checks and stale cookies stay out of the window — they have their own pauses. The state lives in memory and starts fresh after a restart.</p>
     </div>
     <div class="form-row">
       <label>Default retention</label>
