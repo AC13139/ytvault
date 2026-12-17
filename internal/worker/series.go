@@ -363,7 +363,7 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 			os.RemoveAll(staging)
 		}
 	}()
-	staged, err := w.downloadWatched(ctx, task, func(c context.Context) (string, error) {
+	staged, err := w.downloadWatched(ctx, task, true, func(c context.Context) (string, error) {
 		return ytdlp.Download(c, item.URL, staging, "%(id)s.%(ext)s", cfg.VideoFormat)
 	})
 	if err != nil && isCookieInvalid(err) {
@@ -448,7 +448,7 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 // that really needs the account — a members-only or a private one — waits
 // for a new export of the cookies (Issue #90).
 func (w *Worker) downloadStagedAsGuest(ctx context.Context, task models.Task, item models.MediaItem, staging, format string) (string, error) {
-	path, err := w.downloadWatched(ctx, task, func(c context.Context) (string, error) {
+	path, err := w.downloadWatched(ctx, task, true, func(c context.Context) (string, error) {
 		return ytdlp.DownloadGuest(c, item.URL, staging, "%(id)s.%(ext)s", format)
 	})
 	if err == nil {

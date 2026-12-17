@@ -713,7 +713,11 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			case "unavailable":
 				statusCell += ` <span class="src-meta" style="font-size:11px" title="The video is gone: private, deleted or members-only. There is nothing to retry.">unavailable</span>`
 			case "stalled":
-				statusCell += ` <span class="src-meta" style="font-size:11px" title="The download made no progress; resume it to continue from the bytes already on disk.">no progress — Resume</span>`
+				hint := "no progress"
+				if t.PartialBytes > 0 {
+					hint = "no progress — Resume"
+				}
+				statusCell += fmt.Sprintf(` <span class="src-meta" style="font-size:11px" title="The download made no progress; retry it to try again.">%s</span>`, hint)
 			case "no_formats":
 				statusCell += ` <span class="src-meta" style="font-size:11px" title="The session got no usable format list (only storyboards or none). Usually the session or the exit was throttled; try again later.">no usable formats</span>`
 			}
@@ -1599,7 +1603,6 @@ tr[data-status="queued"] td{opacity:0.6}
     <div class="form-row">
       <label>Stall timeout</label>
       <select id="cfg-stall">
-        <option value="2">2 minutes</option>
         <option value="5">5 minutes</option>
         <option value="10">10 minutes</option>
         <option value="20">20 minutes</option>

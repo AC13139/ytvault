@@ -32,14 +32,17 @@ const (
 	adaptiveRateCaution = 0.05
 )
 
-// adaptiveExcludedCodes are the failures that say nothing about the pace of
-// the queue and stay out of the window: the session was refused or is
-// waiting, or the user stopped the task (Issue #78).
-var adaptiveExcludedCodes = map[string]bool{
-	"rate_limited":   true,
-	"bot_check":      true,
-	"cookie_invalid": true,
-	"cancelled":      true,
+// adaptiveCountedFailures are the failures that say the pace is the
+// problem: a transfer that broke off, a download that stalled, a captcha.
+//
+// Everything else stays out of the window: a video that is gone, a format
+// it does not have, a wrong login or an internal error of yt-dlp would
+// fail at any pace, and the pauses of the session (rate limit, bot check,
+// stale cookies) have their own mechanisms (Issue #78).
+var adaptiveCountedFailures = map[string]bool{
+	"network": true,
+	"stalled": true,
+	"captcha": true,
 }
 
 // recordDownloadOutcome adds the result of one download attempt to the
@@ -48,7 +51,7 @@ func (w *Worker) recordDownloadOutcome(task models.Task, success bool, code stri
 	if task.Type != "download" || w.store == nil {
 		return
 	}
-	if !success && adaptiveExcludedCodes[code] {
+	if !success && !adaptiveCountedFailures[code] {
 		return
 	}
 	window := w.store.GetConfig().AdaptiveWindowSize
@@ -72,6 +75,9 @@ func (w *Worker) intervalFactor() int {
 	if w.store != nil {
 		cfg := w.store.GetConfig()
 		if cfg.AdaptiveInterval != nil && !*cfg.AdaptiveInterval {
+			w.mu.Lock()
+			w.lastIntervalFactor = 1
+			w.mu.Unlock()
 			return 1
 		}
 	}

@@ -157,7 +157,13 @@ func ytdlpCmd(ctx context.Context, args []string) (*exec.Cmd, func()) {
 		if cmd.Process == nil {
 			return nil
 		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			// The group is gone already: that is the end that was
+			// wanted, not a failure to cancel.
+			return os.ErrProcessDone
+		}
+		return err
 	}
 	cmd.WaitDelay = 2 * time.Second
 	return cmd, cleanup

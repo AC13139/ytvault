@@ -40,10 +40,21 @@ const stallCheckInterval = 30 * time.Second
 // and reported as errStalledDownload. A download that keeps fetching —
 // quickly or slowly — is left alone: the predicate is "nothing changed",
 // not "how fast it goes".
-func (w *Worker) downloadWatched(ctx context.Context, task models.Task, run func(context.Context) (string, error)) (string, error) {
+func (w *Worker) downloadWatched(ctx context.Context, task models.Task, staged bool, run func(context.Context) (string, error)) (string, error) {
 	timeout := w.stallTimeout()
 	if timeout <= 0 {
 		return run(ctx)
+	}
+	// The bytes are looked for where this download writes them: the
+	// staging dir of the task, or the media dir of a download that writes
+	// straight into it. Looking in the staging dir of a legacy download
+	// would see bytes that do not move while the real download grows
+	// (Issue #77).
+	bytesNow := func() int64 {
+		if staged {
+			return stagingBytes(stagingDir(w.downloadDir, task.ID))
+		}
+		return w.mediaPartialBytes(task)
 	}
 	check := timeout / 4
 	if check > stallCheckInterval {
@@ -63,7 +74,7 @@ func (w *Worker) downloadWatched(ctx context.Context, task models.Task, run func
 		defer close(watcherDone)
 		ticker := time.NewTicker(check)
 		defer ticker.Stop()
-		last := w.partialBytes(task)
+		last := bytesNow()
 		lastChange := time.Now()
 		for {
 			select {
@@ -72,7 +83,7 @@ func (w *Worker) downloadWatched(ctx context.Context, task models.Task, run func
 			case <-dlCtx.Done():
 				return
 			case now := <-ticker.C:
-				bytes := w.partialBytes(task)
+				bytes := bytesNow()
 				if bytes != last {
 					last = bytes
 					lastChange = now
@@ -93,9 +104,23 @@ func (w *Worker) downloadWatched(ctx context.Context, task models.Task, run func
 	close(stop)
 	<-watcherDone
 	if err != nil && stalled.Load() {
-		return "", fmt.Errorf("%w: 已下载 %d 字节", errStalledDownload, w.partialBytes(task))
+		return "", fmt.Errorf("%w: 已下载 %d 字节", errStalledDownload, bytesNow())
 	}
 	return path, err
+}
+
+// mediaPartialBytes returns the bytes of the task's download that are
+// already on disk in the media directory.
+func (w *Worker) mediaPartialBytes(task models.Task) int64 {
+	if task.Type != "download" || w.store == nil {
+		return 0
+	}
+	item, ok := w.store.GetMediaItem(task.EntityID)
+	if !ok {
+		return 0
+	}
+	payload, _ := w.scanPartials().ofVideo(item.VideoID)
+	return legacyPartialBytes(payload)
 }
 
 // stallTimeout is how long a download may go without fetching any new

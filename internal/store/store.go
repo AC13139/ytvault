@@ -1375,9 +1375,10 @@ const (
 	// the setting existed.
 	DefaultStallTimeoutMinutes = 10
 	// MinStallTimeoutMinutes is the shortest wait the settings page
-	// offers: a shorter one would cancel a download that is still
-	// fetching its player response.
-	MinStallTimeoutMinutes = 1
+	// offers: yt-dlp may spend a minute and a half on the player
+	// response and the format listing before the first byte arrives, so
+	// a shorter wait would cancel a download that is merely starting.
+	MinStallTimeoutMinutes = 3
 	// MaxStallTimeoutMinutes is the longest wait: a download that holds
 	// the slot for two hours without a byte is not going to finish.
 	MaxStallTimeoutMinutes = 120

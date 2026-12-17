@@ -276,7 +276,13 @@ func TestThePausesStayOutOfTheAdaptiveWindow(t *testing.T) {
 	}
 	w := New(s, t.TempDir())
 
-	for _, code := range []string{"rate_limited", "bot_check", "cookie_invalid", "cancelled"} {
+	for _, code := range []string{
+		"rate_limited", "bot_check", "cookie_invalid", "cancelled",
+		// A video that is gone or has no usable format would fail at
+		// any pace and must not stretch the interval.
+		"unavailable", "format_unavailable", "no_formats", "age_gate", "auth_required",
+		"execution_failed",
+	} {
 		recordOutcome(w, false, code, store.DefaultAdaptiveWindowSize)
 	}
 	if got := w.intervalFactor(); got != 1 {

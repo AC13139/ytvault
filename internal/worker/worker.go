@@ -724,7 +724,7 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	if !task.Resume {
 		w.removeVideoPartials(item.VideoID)
 	}
-	filePath, err := w.downloadWatched(ctx, task, func(c context.Context) (string, error) {
+	filePath, err := w.downloadWatched(ctx, task, false, func(c context.Context) (string, error) {
 		return ytdlp.Download(c, item.URL, w.downloadDir, tmpl, cfg.VideoFormat)
 	})
 	if err != nil && isCookieInvalid(err) {
@@ -763,7 +763,7 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 // when the guest is refused the video as well: then the account is what
 // is missing, and the task waits for new cookies.
 func (w *Worker) downloadAsGuest(ctx context.Context, task models.Task, item models.MediaItem, tmpl, format string) (string, error) {
-	path, err := w.downloadWatched(ctx, task, func(c context.Context) (string, error) {
+	path, err := w.downloadWatched(ctx, task, false, func(c context.Context) (string, error) {
 		return ytdlp.DownloadGuest(c, item.URL, w.downloadDir, tmpl, format)
 	})
 	if err == nil {
