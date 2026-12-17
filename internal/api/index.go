@@ -296,6 +296,15 @@ func (a *App) cookieStatusForUI() (exists bool, sizeStr string, modTimeStr strin
 	a.cookiesMu.Unlock()
 
 	if v == nil {
+		// The worker checks the cookies on its own, and it finds out
+		// earlier than a person clicking the button does (Issue #75).
+		// The badge says the same thing the queue says (Issue #83).
+		if valid, known, _ := a.worker.CookieStatus(); known {
+			if valid {
+				return true, sizeStr, modTimeStr, "Valid", "badge-succeeded", hasLogin
+			}
+			return true, sizeStr, modTimeStr, "Expired / Invalid", "badge-failed", hasLogin
+		}
 		return true, sizeStr, modTimeStr, "Not tested", "badge-pending", hasLogin
 	}
 	if *v {
@@ -2172,14 +2181,14 @@ function renderTaskQueue(){
     // start. The reason differs: a limit clears by itself, invalid
     // cookies need a new export.
     if(reason==='cookie_invalid'){
-      note.textContent=' - the account cookies are no longer valid, the queue waits for a new export';
+      note.textContent=' - the account cookies are no longer valid, the tasks that need them wait for a new export';
     }else if(reason==='bot_check'){
       note.textContent=' - YouTube refused this session as a bot, the queue is paused for '+fmtCountdown(paused-now);
     }else{
       note.textContent=' - YouTube limited this session, the queue is paused for '+fmtCountdown(paused-now);
     }
   }else if(reason==='cookie_invalid'){
-    note.textContent=' - the account cookies are no longer valid, the queue waits for a new export';
+    note.textContent=' - the account cookies are no longer valid, the tasks that need them wait for a new export';
   }else if(queued>0&&running===0&&target>0){
     const left=target-now;
     note.textContent=left>0?' - next queued task will start in '+fmtCountdown(left):' - next queued task is starting now';

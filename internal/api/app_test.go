@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -497,5 +498,112 @@ func TestDownloadAllReturnsZeroCountForSourceWithNoMedia(t *testing.T) {
 	}
 	if resp.Count != 0 {
 		t.Fatalf("expected count=0, got %d", resp.Count)
+	}
+}
+
+// fakeCookieYTDLP puts a yt-dlp at the front of PATH that answers a check
+// of the cookies the way yt-dlp does: it warns that the account cookies
+// are no longer valid and goes on as a guest.
+func fakeCookieYTDLP(t *testing.T, stale bool) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n"
+	if stale {
+		script += "echo \"WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser.\" >&2\n"
+	}
+	script += "echo '[]'\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestTheCookieCheckAndTheQueueAgree: the button in the view and the queue
+// must not contradict each other about the same cookie file. yt-dlp says
+// that the cookies are no longer valid in a warning and goes on as a guest,
+// so the exit code alone does not tell (Issue #83).
+func TestTheCookieCheckAndTheQueueAgree(t *testing.T) {
+	fakeCookieYTDLP(t, true)
+
+	app := newTestApp(t)
+	cookies := ".youtube.com\tTRUE\t/\tFALSE\t0\tSID\tsession\n"
+	if err := os.WriteFile(app.cookiesPath, []byte(cookies), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cookies/validate", nil)
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("validate status = %d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Valid   bool   `json:"valid"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Valid {
+		t.Fatalf("the stale cookies are reported as valid: %s", resp.Message)
+	}
+	if !strings.Contains(resp.Message, "cookies") {
+		t.Fatalf("the message does not say what to do: %q", resp.Message)
+	}
+
+	// The queue sees the same file, and it says the same thing.
+	valid, known, message := app.worker.CookieStatus()
+	if !known {
+		t.Fatal("the queue does not know the state of the cookies")
+	}
+	if valid {
+		t.Fatalf("the queue says the stale cookies are valid: %q", message)
+	}
+
+	// The status endpoint is the view of the queue: it agrees too.
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/cookies/status", nil)
+	statusW := httptest.NewRecorder()
+	app.Routes().ServeHTTP(statusW, statusReq)
+	var status struct {
+		Valid   *bool  `json:"valid"`
+		Message string `json:"validationMessage"`
+	}
+	if err := json.Unmarshal(statusW.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Valid == nil {
+		t.Fatalf("the status says nothing about the cookies: %s", statusW.Body.String())
+	}
+	if *status.Valid {
+		t.Fatalf("the status says the stale cookies are valid: %s", statusW.Body.String())
+	}
+}
+
+// TestTheCookieCheckSaysTheValidCookiesAreValid: the other half of the
+// same agreement (Issue #83).
+func TestTheCookieCheckSaysTheValidCookiesAreValid(t *testing.T) {
+	fakeCookieYTDLP(t, false)
+
+	app := newTestApp(t)
+	cookies := ".youtube.com\tTRUE\t/\tFALSE\t0\tSID\tsession\n"
+	if err := os.WriteFile(app.cookiesPath, []byte(cookies), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cookies/validate", nil)
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+	var resp struct {
+		Valid bool `json:"valid"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Valid {
+		t.Fatalf("the valid cookies are reported as invalid: %s", w.Body.String())
+	}
+	valid, known, _ := app.worker.CookieStatus()
+	if !known || !valid {
+		t.Fatalf("the queue does not agree with the check: valid=%v known=%v", valid, known)
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"ytvault/internal/models"
 	"ytvault/internal/store"
+	"ytvault/internal/ytdlp"
 )
 
 // fakeRateLimitedYTDLP puts a yt-dlp at the front of PATH that always fails
@@ -272,7 +273,9 @@ func TestBotCheckGivesUpAfterTheLimit(t *testing.T) {
 	limit := w.maxDeferAttempts()
 	for i := 1; i <= limit; i++ {
 		// The pause is over: the task is tried again.
-		w.liftPause(PauseBotCheck)
+		w.mu.Lock()
+		w.botCheckUntil = time.Now().Add(-time.Second)
+		w.mu.Unlock()
 		w.execute(context.Background(), task, uint64(i), nil)
 		got, _ := s.GetTask(task.ID)
 		if got.Status != models.TaskStatusQueued {
@@ -283,7 +286,9 @@ func TestBotCheckGivesUpAfterTheLimit(t *testing.T) {
 		}
 	}
 	// The next attempt is the last one: the task is given up on.
-	w.liftPause(PauseBotCheck)
+	w.mu.Lock()
+	w.botCheckUntil = time.Now().Add(-time.Second)
+	w.mu.Unlock()
 	w.execute(context.Background(), task, uint64(limit+1), nil)
 	got, _ := s.GetTask(task.ID)
 	if got.Status != models.TaskStatusFailed {
@@ -346,8 +351,9 @@ func TestBotCheckIsRetriedAfterTheCooldown(t *testing.T) {
 }
 
 // TestStaleCookiesPostponeTheTask: the account cookies the browser rotated
-// are no longer accepted. The task says that, the queue waits for a new
-// export, and no request is wasted on YouTube in the meantime (Issue #75).
+// are no longer accepted. The task waits for a new export, and the queue
+// goes on with the other tasks: a download may still go through as a
+// guest, so the queue does not stop for the cookies (Issue #75, #85).
 func TestStaleCookiesPostponeTheTask(t *testing.T) {
 	callsFile := fakeRefusedYTDLP(t, true)
 
@@ -378,16 +384,138 @@ func TestStaleCookiesPostponeTheTask(t *testing.T) {
 	if !strings.Contains(got.ErrorMessage, "cookies") {
 		t.Fatalf("the message does not say what to do: %q", got.ErrorMessage)
 	}
-
-	reason, _, paused := w.QueuePause()
-	if !paused || reason != PauseCookieInvalid {
-		t.Fatalf("the queue is not paused for the stale cookies: %q", reason)
+	// Only a person ends this wait, so there is no moment to count down
+	// to.
+	if got.RetryAfter != nil {
+		t.Fatalf("the task has a retry moment %s, want none", got.RetryAfter)
 	}
 
-	// The second download does not reach YouTube either.
-	second := queuedDownload(t, s, "vid2")
-	w.execute(context.Background(), second, 2, nil)
-	if calls := ytDLPCalls(t, callsFile); calls != 1 {
-		t.Fatalf("yt-dlp was called %d times, want 1: the queue kept talking with stale cookies", calls)
+	// The queue is not paused: the other tasks go on (Issue #85).
+	if _, _, paused := w.QueuePause(); paused {
+		t.Fatalf("the queue is paused for the stale cookies, want it to go on")
+	}
+
+	// The task waits: it is not started again while the cookies are
+	// stale.
+	w.rememberCookieCheck(cookieStale, "cookies 已失效")
+	before := ytDLPCalls(t, callsFile)
+	w.resumeQueue()
+	time.Sleep(200 * time.Millisecond)
+	if calls := ytDLPCalls(t, callsFile); calls != before {
+		t.Fatalf("yt-dlp was called %d times, want %d: the task did not wait for the cookies", calls, before)
+	}
+}
+
+// TestTheTaskGoesOnWhenNewCookiesCome: a task that waited for new cookies
+// is tried again as soon as the cookies work (Issue #85).
+func TestTheTaskGoesOnWhenNewCookiesCome(t *testing.T) {
+	fakeRefusedYTDLP(t, true)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	defer w.Stop()
+
+	cfg := s.GetConfig()
+	cfg.DownloadIntervalSeconds = 1
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+	got, _ := s.GetTask(task.ID)
+	if got.DeferReason != "cookie_invalid" {
+		t.Fatalf("the defer reason is %q, want %q", got.DeferReason, "cookie_invalid")
+	}
+
+	// The cookies work again: the task that waited for them goes on.
+	w.CookieVerdictFound(ytdlp.CookieVerdict{Valid: true, Message: "cookies 有效。"})
+	w.resumeQueue()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		got, _ = s.GetTask(task.ID)
+		if got.DeferAttempts >= 2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the task was not tried again: it was postponed %d times", got.DeferAttempts)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestTheWaitingTaskKeepsItsAttempt: a task that waits for new cookies
+// must not spend one of its attempts on a guess. Neither a check that
+// failed nor a restart says anything about the cookies, and the task may
+// be given up on after three rounds (Issue #85).
+func TestTheWaitingTaskKeepsItsAttempt(t *testing.T) {
+	fakeRefusedYTDLP(t, true)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+	got, _ := s.GetTask(task.ID)
+	if got.DeferAttempts != 1 {
+		t.Fatalf("the task was postponed %d times, want 1", got.DeferAttempts)
+	}
+
+	// A restart: the new worker knows nothing about the cookies yet. The
+	// task that waits for them is left alone.
+	restarted := New(s, t.TempDir())
+	defer restarted.Stop()
+	restarted.resumeQueue()
+	time.Sleep(200 * time.Millisecond)
+	got, _ = s.GetTask(task.ID)
+	if got.DeferAttempts != 1 {
+		t.Fatalf("the task spent an attempt on a guess: %d postponements", got.DeferAttempts)
+	}
+	if got.Status != models.TaskStatusQueued {
+		t.Fatalf("the task is %s, want it to wait in the queue", got.Status)
+	}
+}
+
+// TestTheQueuePicksUpTheWaitingTasks: a task that waits in the queue is
+// picked up by the watcher. A queue that has work waiting and nobody
+// running it is a queue that stands still (Issue #87).
+func TestTheQueuePicksUpTheWaitingTasks(t *testing.T) {
+	fakeRefusedYTDLP(t, false)
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	defer w.Stop()
+
+	cfg := s.GetConfig()
+	cfg.DownloadIntervalSeconds = 1
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	task := queuedDownload(t, s, "vid1")
+	// Nobody runs the task: it waits in the queue.
+	w.tick()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		got, _ := s.GetTask(task.ID)
+		if got.DeferAttempts >= 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the task was not picked up: it waits for nobody")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

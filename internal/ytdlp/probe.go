@@ -30,7 +30,6 @@ func ProbeVideo(videoURL string) (ProbeInfo, error) {
 		return ProbeInfo{}, fmt.Errorf("invalid video url: %w", err)
 	}
 	args := append(baseArgs(),
-		"--no-warnings",
 		"--skip-download",
 		"--print-json",
 		"--socket-timeout", "30",
@@ -47,6 +46,11 @@ func ProbeVideo(videoURL string) (ProbeInfo, error) {
 			// account cannot see is not a video that can be downloaded
 			// either, and the caller has to be able to tell the two apart
 			// (Issue #28).
+			//
+			// The warnings are left in: the one that says the account
+			// cookies are no longer valid is what tells a video the
+			// session may not see from a video that is really gone
+			// (Issue #84).
 			stderr := strings.TrimSpace(string(exitErr.Stderr))
 			return ProbeInfo{}, NewError(Classify(stderr), stderr, err)
 		}
