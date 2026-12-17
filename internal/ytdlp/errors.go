@@ -134,13 +134,34 @@ func Classify(stderr string) Kind {
 	//
 	// A failure that has a reason of its own keeps it: a video that is
 	// gone is gone whatever the cookies say.
+	//
+	// A video this session may not see is the exception: "members-only"
+	// and "private" are said to the session that asks, not to the video.
+	// A dead session is told the same thing about a video it would have
+	// been allowed to watch, and the video would be skipped for good
+	// (Issue #84).
 	switch kind {
 	case KindBotCheck, KindAuth, KindUnknown:
 		if CookieInvalid(stderr) {
 			return KindCookieInvalid
 		}
+	case KindUnavail:
+		if CookieInvalid(stderr) && !videoIsGone(stderr) {
+			return KindCookieInvalid
+		}
 	}
 	return kind
+}
+
+// videoIsGone reports whether the message says that the video itself is
+// gone, rather than that this session may not see it.
+//
+// "This video is no longer available" is about the video. "Private video"
+// and "members-only" are about the session that asks, and a session that
+// works may well be allowed to watch it (Issue #84).
+func videoIsGone(stderr string) bool {
+	s := strings.ToLower(withoutWarnings(stderr))
+	return contains(s, "no longer available", "has been removed", "was removed")
 }
 
 // classifyOutput maps the output of a failed yt-dlp run to a Kind, with
@@ -197,7 +218,7 @@ var kindMessage = map[Kind]string{
 	KindInternal:          "yt-dlp 自身报错，不是这个视频的问题。",
 	KindNetwork:           "网络错误。",
 	KindFormatUnavailable: "这个视频没有可用的下载格式（请求的格式它没有提供）。",
-	KindCookieInvalid:     "cookies 已失效（浏览器把它们轮转了）。请重新导出 cookies 后重试；队列会先停下来等新的 cookies。",
+	KindCookieInvalid:     "cookies 已失效（浏览器把它们轮转了）。请重新导出 cookies 后重试；这个任务会等新的 cookies。",
 	KindUnknown:           "下载失败。",
 }
 
