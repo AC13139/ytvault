@@ -1383,6 +1383,19 @@ const (
 	MaxStallTimeoutMinutes = 120
 )
 
+// Bounds of the adaptive download interval (Issue #78).
+const (
+	// DefaultAdaptiveWindowSize is how many recent attempts the failure
+	// rate is measured over when the setting does not say otherwise.
+	DefaultAdaptiveWindowSize = 20
+	// MinAdaptiveWindowSize is the shortest window the settings page
+	// offers: a shorter one reacts to every single failure.
+	MinAdaptiveWindowSize = 5
+	// MaxAdaptiveWindowSize is the longest window: a longer one takes too
+	// long to notice that the failures stopped.
+	MaxAdaptiveWindowSize = 100
+)
+
 // Folder naming presets (yt-dlp output template fragments)
 var FolderPresets = map[string]string{
 	"channel":       "%(uploader,channel,id)s",
@@ -1451,6 +1464,7 @@ func (s *Store) GetConfig() models.Config {
 			MaxResumeTimes:          DefaultMaxResumeTimes,
 			MaxBotCheckRetries:      DefaultMaxBotCheckRetries,
 			StallTimeoutMinutes:     DefaultStallTimeoutMinutes,
+			AdaptiveWindowSize:      DefaultAdaptiveWindowSize,
 		}
 		c.Series = defaultSeriesSettings()
 		return c
@@ -1504,6 +1518,14 @@ func (s *Store) GetConfig() models.Config {
 	}
 	if c.StallTimeoutMinutes > MaxStallTimeoutMinutes {
 		c.StallTimeoutMinutes = MaxStallTimeoutMinutes
+	}
+	// A stored config without the window size keeps the window the
+	// default uses (Issue #78).
+	if c.AdaptiveWindowSize <= 0 {
+		c.AdaptiveWindowSize = DefaultAdaptiveWindowSize
+	}
+	if c.AdaptiveWindowSize > MaxAdaptiveWindowSize {
+		c.AdaptiveWindowSize = MaxAdaptiveWindowSize
 	}
 	c.Series = applySeriesDefaults(c.Series)
 	return c
@@ -1581,6 +1603,14 @@ func (s *Store) UpdateConfig(cfg models.Config) error {
 	}
 	if cfg.StallTimeoutMinutes > MaxStallTimeoutMinutes {
 		cfg.StallTimeoutMinutes = MaxStallTimeoutMinutes
+	}
+	// The window size is clamped here as well as on read, so the file
+	// holds the value the worker will actually use (Issue #78).
+	if cfg.AdaptiveWindowSize <= 0 {
+		cfg.AdaptiveWindowSize = DefaultAdaptiveWindowSize
+	}
+	if cfg.AdaptiveWindowSize > MaxAdaptiveWindowSize {
+		cfg.AdaptiveWindowSize = MaxAdaptiveWindowSize
 	}
 	s.state.Config = &cfg
 	return s.saveLocked()

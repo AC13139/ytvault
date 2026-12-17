@@ -265,6 +265,7 @@ Configure download behavior and appearance.
 - **Max resume times** — how often a download that was cut off continues on its own (1 to 10, default 3). A task that continues goes to the front of the queue, so it does not wait behind everything that was queued after it
 - **Max bot-check retries** — how often a task that YouTube refused as a bot is put back into the queue after the session has cooled down (1 to 10, default 3). The task is given up after that, so a session that is refused over and over is not talked to for ever. The same limit counts the tasks that wait for new cookies
 - **Stall timeout** — how long a download may fetch no new bytes before the watchdog cancels it (1 to 120 minutes, default 10). The task keeps the bytes it already has and continues from them; a download that is merely slow is left alone
+- **Adaptive download interval** — on by default. The interval is multiplied when the recent download attempts fail often (×2 above 5%, ×4 above 30%, over the last 20 attempts by default); a rate limit, a bot check and stale cookies stay out of the window because they have their own pauses
 - **Default retention** — global cleanup policy (per-source can override)
 
 ---

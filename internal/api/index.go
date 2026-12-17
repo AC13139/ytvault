@@ -1606,6 +1606,21 @@ tr[data-status="queued"] td{opacity:0.6}
       </select>
     </div>
     <p class="src-meta" style="margin:0 0 10px 0">A download that fetches no new bytes for this long is cancelled and continues from what it already has on disk, instead of holding the download slot forever. A download that is merely slow is left alone.</p>
+    <div style="margin:10px 0 8px 0;padding:12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:10px">
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;margin-bottom:8px">
+        <input type="checkbox" id="cfg-adaptive" style="width:auto;margin:0" checked> Adaptive download interval (slow down when recent attempts fail often)
+      </label>
+      <div class="form-row" style="margin:0">
+        <label>Failure window</label>
+        <select id="cfg-adaptive-window">
+          <option value="10">10 attempts</option>
+          <option value="20">20 attempts</option>
+          <option value="50">50 attempts</option>
+          <option value="100">100 attempts</option>
+        </select>
+      </div>
+      <p class="src-meta" style="margin:6px 0 0 0">The interval is multiplied by 2 when more than 5% of the recent download attempts failed, and by 4 above 30%. Rate limits, bot checks and stale cookies stay out of the window — they have their own pauses. The state lives in memory and starts fresh after a restart.</p>
+    </div>
     <div class="form-row">
       <label>Default retention</label>
       <select id="cfg-retention">
@@ -2560,6 +2575,8 @@ async function loadConfig(){
     setSelect('cfg-maxresume',String(c.maxResumeTimes||3));
     setSelect('cfg-maxbotcheck',String(c.maxBotCheckRetries||3));
     setSelect('cfg-stall',String(c.stallTimeoutMinutes||10));
+    setSelect('cfg-adaptive-window',String(c.adaptiveWindowSize||20));
+    document.getElementById('cfg-adaptive').checked=c.adaptiveInterval!==false;
     setSelect('cfg-retention',String(c.defaultRetentionDays||0));
     document.getElementById('cfg-pl-folder').checked=c.playlistFolderOverride!==false;
     document.getElementById('cfg-pl-file').checked=c.playlistFileOverride!==false;
@@ -2597,6 +2614,8 @@ async function saveConfig(){
     maxResumeTimes:parseInt(document.getElementById('cfg-maxresume').value)||3,
     maxBotCheckRetries:parseInt(document.getElementById('cfg-maxbotcheck').value)||3,
     stallTimeoutMinutes:parseInt(document.getElementById('cfg-stall').value)||10,
+    adaptiveInterval:document.getElementById('cfg-adaptive').checked,
+    adaptiveWindowSize:parseInt(document.getElementById('cfg-adaptive-window').value)||20,
     defaultRetentionDays:parseInt(document.getElementById('cfg-retention').value)||0,
     series:seriesConfigBody()
   };
