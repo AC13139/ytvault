@@ -33,6 +33,8 @@ func TestClassify(t *testing.T) {
 		{"attribute error", "ERROR: UnboundLocalError: local variable referenced before assignment", KindInternal},
 		{"network", "ERROR: unable to download video data: <urlopen error timed out>", KindNetwork},
 		{"connection reset", "ERROR: unable to download: Connection reset by peer", KindNetwork},
+		{"got error partial read", "[download] Got error: 512 bytes read, 1024 more expected", KindNetwork},
+		{"zero bytes read", "[download] Got error: 0 bytes read. Giving up after 3 retries", KindNetwork},
 		{"unknown", "ERROR: something else entirely", KindUnknown},
 	}
 	for _, c := range cases {
@@ -292,4 +294,53 @@ func TestTruncateStderrKeepsTheEnd(t *testing.T) {
 	if len(got) > maxStderrInMessage+4 {
 		t.Fatalf("the message is %d characters long, want about %d", len(got), maxStderrInMessage)
 	}
+}
+
+// fakeFormatsYTDLP puts a yt-dlp at the front of PATH that answers a
+// format listing (-J) with the given JSON and every other run with the
+// requested-format error.
+func fakeFormatsYTDLP(t *testing.T, formatsJSON string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = \"-J\" ]; then echo '" + formatsJSON + "'; exit 0; fi\n" +
+		"done\n" +
+		"echo \"ERROR: [youtube] abc: Requested format is not available. Use --list-formats for a list of available formats\" >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestDownloadTellsNoFormatsFromARefusedFormat: a format list with only
+// storyboards or nothing at all is not the same failure as a video that
+// has formats but refuses the requested one. The first is the session
+// being degraded, the second is a format negotiation (Issue #79).
+func TestDownloadTellsNoFormatsFromARefusedFormat(t *testing.T) {
+	t.Run("only storyboards in the list", func(t *testing.T) {
+		fakeFormatsYTDLP(t, `{"id":"abc","formats":[{"format_id":"sb0","ext":"mhtml","vcodec":"none","acodec":"none","protocol":"mhtml"}]}`)
+		_, err := Download(t.Context(), "https://www.youtube.com/watch?v=abc", t.TempDir(), "", "")
+		kind, ok := KindOf(err)
+		if !ok || kind != KindNoFormats {
+			t.Fatalf("KindOf = %q (classified=%v), want %q (err=%v)", kind, ok, KindNoFormats, err)
+		}
+	})
+	t.Run("no formats in the list", func(t *testing.T) {
+		fakeFormatsYTDLP(t, `{"id":"abc","formats":[]}`)
+		_, err := Download(t.Context(), "https://www.youtube.com/watch?v=abc", t.TempDir(), "", "")
+		kind, ok := KindOf(err)
+		if !ok || kind != KindNoFormats {
+			t.Fatalf("KindOf = %q (classified=%v), want %q (err=%v)", kind, ok, KindNoFormats, err)
+		}
+	})
+	t.Run("formats exist but the download is refused them", func(t *testing.T) {
+		fakeFormatsYTDLP(t, `{"id":"abc","formats":[{"format_id":"137","ext":"mp4","vcodec":"avc1.640028","acodec":"none","height":1080}]}`)
+		_, err := Download(t.Context(), "https://www.youtube.com/watch?v=abc", t.TempDir(), "", "")
+		kind, ok := KindOf(err)
+		if !ok || kind != KindFormatUnavailable {
+			t.Fatalf("KindOf = %q (classified=%v), want %q (err=%v)", kind, ok, KindFormatUnavailable, err)
+		}
+	})
 }

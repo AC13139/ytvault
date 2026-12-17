@@ -2,9 +2,13 @@ package worker
 
 import (
 	"context"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"ytvault/internal/models"
+	"ytvault/internal/store"
 )
 
 // TestDownloadPauseReservesTheSlot: a download that waits for the pause
@@ -197,5 +201,113 @@ func TestTheGateKeepsTheOrderOfTheResumes(t *testing.T) {
 	}
 	if g.isGranted(second) {
 		t.Fatal("the second continuing download got the slot before the first one")
+	}
+}
+
+// record says the outcome of an attempt in the adaptive window.
+func recordOutcome(w *Worker, success bool, code string, n int) {
+	for i := 0; i < n; i++ {
+		w.recordDownloadOutcome(models.Task{Type: "download"}, success, code)
+	}
+}
+
+// TestTheIntervalStretchesWhenFailuresRise: a session whose recent
+// attempts fail often is talked to more slowly, before the block arrives
+// (Issue #78).
+func TestTheIntervalStretchesWhenFailuresRise(t *testing.T) {
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+	cfg := s.GetConfig()
+	cfg.DownloadIntervalSeconds = 10
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fresh worker uses the configured interval.
+	if got := w.intervalFactor(); got != 1 {
+		t.Fatalf("the interval factor of a fresh worker is %d, want 1", got)
+	}
+
+	recordOutcome(w, false, "network", store.DefaultAdaptiveWindowSize)
+	if got := w.intervalFactor(); got != 4 {
+		t.Fatalf("the factor after a window of failures is %d, want 4", got)
+	}
+	if d := w.downloadInterval(); d < 40*time.Second {
+		t.Fatalf("the interval is %s, want at least 4x10s", d)
+	}
+
+	// The failures stop: the interval comes back.
+	recordOutcome(w, true, "", store.DefaultAdaptiveWindowSize)
+	if got := w.intervalFactor(); got != 1 {
+		t.Fatalf("the factor fell back to %d, want 1", got)
+	}
+	if d := w.downloadInterval(); d >= 20*time.Second {
+		t.Fatalf("the interval stayed at %s, want about 10s", d)
+	}
+}
+
+// TestTheIntervalStretchesTwiceAtAModerateFailureRate: between 5% and 30%
+// the interval doubles (Issue #78).
+func TestTheIntervalStretchesTwiceAtAModerateFailureRate(t *testing.T) {
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+
+	// Four failures in twenty attempts is 20%.
+	recordOutcome(w, false, "network", 4)
+	recordOutcome(w, true, "", store.DefaultAdaptiveWindowSize-4)
+	if got := w.intervalFactor(); got != 2 {
+		t.Fatalf("the factor at 20%% failure rate is %d, want 2", got)
+	}
+}
+
+// TestThePausesStayOutOfTheAdaptiveWindow: a rate limit, a bot check, a
+// stale cookie or a cancelled task is not a sign of the pace, and the
+// interval must not stretch because of them (Issue #78).
+func TestThePausesStayOutOfTheAdaptiveWindow(t *testing.T) {
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+
+	for _, code := range []string{
+		"rate_limited", "bot_check", "cookie_invalid", "cancelled",
+		// A video that is gone or has no usable format would fail at
+		// any pace and must not stretch the interval.
+		"unavailable", "format_unavailable", "no_formats", "age_gate", "auth_required",
+		"execution_failed",
+	} {
+		recordOutcome(w, false, code, store.DefaultAdaptiveWindowSize)
+	}
+	if got := w.intervalFactor(); got != 1 {
+		t.Fatalf("the factor after excluded failures is %d, want 1", got)
+	}
+}
+
+// TestTheAdaptiveIntervalCanBeTurnedOff: the setting turns the stretch off
+// and the configured interval stands regardless of the failure rate
+// (Issue #78).
+func TestTheAdaptiveIntervalCanBeTurnedOff(t *testing.T) {
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir())
+
+	off := false
+	cfg := s.GetConfig()
+	cfg.AdaptiveInterval = &off
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	recordOutcome(w, false, "network", store.DefaultAdaptiveWindowSize)
+	if got := w.intervalFactor(); got != 1 {
+		t.Fatalf("the factor with the adaptive interval off is %d, want 1", got)
 	}
 }

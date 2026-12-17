@@ -78,6 +78,16 @@ type Worker struct {
 	// cookieOKAt is when a check last found the account cookies working.
 	// A task that was postponed before that moment may run (Issue #91).
 	cookieOKAt time.Time
+	// stallTimeoutOverride overrides the setting the watchdog reads. It
+	// is set by tests; a zero value uses the setting (Issue #77).
+	stallTimeoutOverride time.Duration
+	// recentAttempts is the sliding window of the last download attempts:
+	// true for one that succeeded, false for one that failed. It is what
+	// the adaptive interval measures the failure rate over (Issue #78).
+	recentAttempts []bool
+	// lastIntervalFactor is the multiplier of the last calculation, so
+	// that a change is logged once (Issue #78).
+	lastIntervalFactor int
 	// checkRunning tells whether a check of the cookies is running, and
 	// checkPending whether another one is wanted (Issue #75).
 	checkRunning bool
@@ -434,11 +444,15 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64, re
 			code = "cancelled"
 			execErr = fmt.Errorf("task cancelled by user")
 			log.Printf("worker: task %s (%s) cancelled", task.ID, task.Type)
+			w.recordDownloadOutcome(task, false, code)
 			if err := w.store.FailTask(task.ID, code, execErr.Error()); err != nil {
 				log.Printf("worker: fail task %s: %v", task.ID, err)
 			}
 			return
 		}
+		// The outcome of this attempt is what the adaptive interval
+		// measures its failure rate over (Issue #78).
+		w.recordDownloadOutcome(task, false, code)
 		// The bytes an interrupted transfer left behind are recorded on
 		// the task: they are what a resume continues from, and the view
 		// says so without walking the media directory (Issue #64).
@@ -514,6 +528,7 @@ func (w *Worker) execute(ctx context.Context, task models.Task, token uint64, re
 		return
 	}
 	log.Printf("worker: task %s (%s) succeeded", task.ID, task.Type)
+	w.recordDownloadOutcome(task, true, "")
 	if err := w.store.SucceedTask(task.ID); err != nil {
 		log.Printf("worker: succeed task %s: %v", task.ID, err)
 	}
@@ -709,14 +724,16 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	if !task.Resume {
 		w.removeVideoPartials(item.VideoID)
 	}
-	filePath, err := ytdlp.Download(ctx, item.URL, w.downloadDir, tmpl, cfg.VideoFormat)
+	filePath, err := w.downloadWatched(ctx, task, false, func(c context.Context) (string, error) {
+		return ytdlp.Download(c, item.URL, w.downloadDir, tmpl, cfg.VideoFormat)
+	})
 	if err != nil && isCookieInvalid(err) {
 		// The account cookies were refused. A video that anybody may
 		// watch is still there for a guest, so the download is tried
 		// once without them before the task waits for a new export
 		// (Issue #90).
 		w.noteCookieInvalid()
-		filePath, err = w.downloadAsGuest(ctx, item, tmpl, cfg.VideoFormat)
+		filePath, err = w.downloadAsGuest(ctx, task, item, tmpl, cfg.VideoFormat)
 	}
 	if err != nil {
 		dlErr := fmt.Errorf("download %s: %w", item.URL, err)
@@ -745,8 +762,10 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 // The failure that is reported is the one of the guest attempt, except
 // when the guest is refused the video as well: then the account is what
 // is missing, and the task waits for new cookies.
-func (w *Worker) downloadAsGuest(ctx context.Context, item models.MediaItem, tmpl, format string) (string, error) {
-	path, err := ytdlp.DownloadGuest(ctx, item.URL, w.downloadDir, tmpl, format)
+func (w *Worker) downloadAsGuest(ctx context.Context, task models.Task, item models.MediaItem, tmpl, format string) (string, error) {
+	path, err := w.downloadWatched(ctx, task, false, func(c context.Context) (string, error) {
+		return ytdlp.DownloadGuest(c, item.URL, w.downloadDir, tmpl, format)
+	})
 	if err == nil {
 		log.Printf("worker: the video was fetched as a guest; the account cookies were refused")
 		return path, nil
@@ -829,6 +848,9 @@ func downloadPoster(url, destPath string) error {
 // session that was rate-limited: the first needs no action, the second
 // clears by itself and the queue should wait (Issue #6).
 func failureCode(err error) string {
+	if errors.Is(err, errStalledDownload) {
+		return "stalled"
+	}
 	var yerr *ytdlp.Error
 	if errors.As(err, &yerr) {
 		switch yerr.Kind {
@@ -850,6 +872,8 @@ func failureCode(err error) string {
 			return "network"
 		case ytdlp.KindFormatUnavailable:
 			return "format_unavailable"
+		case ytdlp.KindNoFormats:
+			return "no_formats"
 		case ytdlp.KindCookieInvalid:
 			return "cookie_invalid"
 		}
@@ -878,13 +902,9 @@ const (
 // two seconds and the default keeps the five to ten seconds the wiki asks
 // for.
 func (w *Worker) downloadInterval() time.Duration {
-	base := downloadPause
-	if w.store != nil {
-		if secs := w.store.GetConfig().DownloadIntervalSeconds; secs > 0 {
-			base = time.Duration(secs) * time.Second
-		}
-	}
-	jitter := base
+	configured := w.baseDownloadInterval()
+	base := configured * time.Duration(w.intervalFactor())
+	jitter := configured
 	if jitter > downloadPauseJitter {
 		jitter = downloadPauseJitter
 	}
@@ -892,6 +912,18 @@ func (w *Worker) downloadInterval() time.Duration {
 		return base
 	}
 	return base + time.Duration(rand.Int63n(int64(jitter)))
+}
+
+// baseDownloadInterval returns the configured gap between two yt-dlp runs,
+// before the jitter and before the adaptive factor.
+func (w *Worker) baseDownloadInterval() time.Duration {
+	base := downloadPause
+	if w.store != nil {
+		if secs := w.store.GetConfig().DownloadIntervalSeconds; secs > 0 {
+			base = time.Duration(secs) * time.Second
+		}
+	}
+	return base
 }
 
 // rateLimitCooldown is how long the session is left alone after YouTube
@@ -952,12 +984,7 @@ func (w *Worker) waitDownloadPause(ctx context.Context) error {
 
 // noteDownloadStarted records that a download is starting.
 func (w *Worker) noteDownloadStarted() {
-	base := downloadPause
-	if w.store != nil {
-		if secs := w.store.GetConfig().DownloadIntervalSeconds; secs > 0 {
-			base = time.Duration(secs) * time.Second
-		}
-	}
+	base := w.baseDownloadInterval() * time.Duration(w.intervalFactor())
 	w.mu.Lock()
 	// The watermark only moves forward: a worker that is already waiting has
 	// reserved its slot, and this must not hand that slot back.

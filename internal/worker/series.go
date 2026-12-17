@@ -363,14 +363,16 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 			os.RemoveAll(staging)
 		}
 	}()
-	staged, err := ytdlp.Download(ctx, item.URL, staging, "%(id)s.%(ext)s", cfg.VideoFormat)
+	staged, err := w.downloadWatched(ctx, task, true, func(c context.Context) (string, error) {
+		return ytdlp.Download(c, item.URL, staging, "%(id)s.%(ext)s", cfg.VideoFormat)
+	})
 	if err != nil && isCookieInvalid(err) {
 		// The account cookies were refused. A video that anybody may
 		// watch is still there for a guest, so the download is tried
 		// once without them before the task waits for a new export
 		// (Issue #90).
 		w.noteCookieInvalid()
-		staged, err = w.downloadStagedAsGuest(ctx, item, staging, cfg.VideoFormat)
+		staged, err = w.downloadStagedAsGuest(ctx, task, item, staging, cfg.VideoFormat)
 	}
 	if err != nil {
 		// A transfer that was cut off leaves its payload behind: the next
@@ -445,8 +447,10 @@ func (w *Worker) runDownloadSeries(ctx context.Context, task models.Task, item m
 // still there for a guest, so it is tried once without them: only a video
 // that really needs the account — a members-only or a private one — waits
 // for a new export of the cookies (Issue #90).
-func (w *Worker) downloadStagedAsGuest(ctx context.Context, item models.MediaItem, staging, format string) (string, error) {
-	path, err := ytdlp.DownloadGuest(ctx, item.URL, staging, "%(id)s.%(ext)s", format)
+func (w *Worker) downloadStagedAsGuest(ctx context.Context, task models.Task, item models.MediaItem, staging, format string) (string, error) {
+	path, err := w.downloadWatched(ctx, task, true, func(c context.Context) (string, error) {
+		return ytdlp.DownloadGuest(c, item.URL, staging, "%(id)s.%(ext)s", format)
+	})
 	if err == nil {
 		log.Printf("worker: the video was fetched as a guest; the account cookies were refused")
 		return path, nil
