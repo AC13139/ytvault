@@ -291,8 +291,7 @@ func (a *App) cookieStatusForUI() (exists bool, sizeStr string, modTimeStr strin
 
 	a.cookiesMu.Lock()
 	v := a.cookiesValid
-	msg := a.cookiesValidMsg
-	_ = msg
+	failed := a.cookiesFailed
 	a.cookiesMu.Unlock()
 
 	if v == nil {
@@ -305,12 +304,38 @@ func (a *App) cookieStatusForUI() (exists bool, sizeStr string, modTimeStr strin
 			}
 			return true, sizeStr, modTimeStr, "Expired / Invalid", "badge-failed", hasLogin
 		}
+		if failed || a.worker.CookieCheckError() != "" {
+			// The check could not be made. That is not a verdict about
+			// the cookies (Issue #91).
+			return true, sizeStr, modTimeStr, "Check failed", "badge-pending", hasLogin
+		}
 		return true, sizeStr, modTimeStr, "Not tested", "badge-pending", hasLogin
+	}
+	if failed {
+		// The last check could not be made: the cookies are neither
+		// proven good nor proven bad (Issue #91).
+		return true, sizeStr, modTimeStr, "Check failed", "badge-pending", hasLogin
 	}
 	if *v {
 		return true, sizeStr, modTimeStr, "Valid", "badge-succeeded", hasLogin
 	}
 	return true, sizeStr, modTimeStr, "Expired / Invalid", "badge-failed", hasLogin
+}
+
+// cookieCheckNote says what the last check of the cookies found, for the
+// cookie panel.
+//
+// A check that could not be made is said as such: it is not a verdict
+// about the cookies, and the reason belongs to the user (Issue #91).
+func (a *App) cookieCheckNote() string {
+	if reason := a.worker.CookieCheckError(); reason != "" {
+		return "最后一次检查没能完成：" + html.EscapeString(reason) +
+			"（这不代表 cookies 失效；队列仍按上一次的结果走）"
+	}
+	if _, _, message := a.worker.CookieStatus(); message != "" {
+		return html.EscapeString(message)
+	}
+	return ""
 }
 
 func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
@@ -1401,7 +1426,9 @@ tr[data-status="queued"] td{opacity:0.6}
       <span class="src-meta">Last modified</span><span class="src-meta" id="ck-mtime">%s</span>
     </div>
     <button class="btn-sm btn-blue" onclick="validateCookies()" id="ck-test-btn">Test Now</button>
+    <button class="btn-sm btn-orange" onclick="assumeCookiesValid()" id="ck-assume-btn">I confirmed the cookies are new — keep downloading</button>
     <span id="ck-test-result" class="src-meta" style="margin-left:8px"></span>
+    <p id="ck-check-note" class="src-meta" style="margin-top:8px">%s</p>
     <p style="color:#64748b;font-size:11px;margin-top:10px">Cookies must be from a <strong>logged-in</strong> YouTube session. Anonymous/visitor cookies will not work for most features. Only upload on a trusted network.</p>
   </div>
 
@@ -2364,7 +2391,15 @@ async function validateCookies(){
   try{
     const res=await fetch('/api/v1/cookies/validate',{method:'POST'});
     const data=await res.json();
-    if(data.valid){
+    if(data.failed){
+      // The check could not be made: that is not a verdict about the
+      // cookies (Issue #91).
+      res_el.textContent='Check failed: '+(data.message||'unknown');res_el.style.color='#fcd34d';
+      toast('The check could not be made — it does not say the cookies are invalid','err');
+    }else if(data.stale){
+      res_el.textContent='Expired: '+(data.message||'unknown');res_el.style.color='#fca5a5';
+      toast('Cookies are no longer valid','err');
+    }else if(data.valid){
       res_el.textContent='Valid!';res_el.style.color='#86efac';
       toast('Cookies are valid','ok');
     }else{
@@ -2374,6 +2409,21 @@ async function validateCookies(){
     setTimeout(()=>location.reload(),2000);
   }catch(e){res_el.textContent='Network error';res_el.style.color='#fca5a5';}
   btn.disabled=false;btn.textContent='Test Now';
+}
+async function assumeCookiesValid(){
+  const btn=document.getElementById('ck-assume-btn');
+  btn.disabled=true;
+  try{
+    const res=await fetch('/api/v1/cookies/assume-valid',{method:'POST'});
+    const data=await res.json();
+    if(res.ok){
+      toast(data.message||'The tasks that wait for cookies will run again','ok');
+      setTimeout(()=>location.reload(),800);
+    }else{
+      toast('Failed: '+(data.error?.message||'unknown'),'err');
+    }
+  }catch(e){toast('Network error','err');}
+  btn.disabled=false;
 }
 async function uploadCookies(){
   const fileInput=document.getElementById('ck-file');
@@ -2398,6 +2448,7 @@ async function uploadCookies(){
       else{toast('Cookies saved — validating…','ok');
       fetch('/api/v1/cookies/validate',{method:'POST'}).then(r=>r.json()).then(d=>{
         if(d.valid)toast('Cookies are valid!','ok');
+        else if(d.failed)toast('The check could not be made — it does not say the cookies are invalid','err');
         else toast('Cookies may be expired: '+(d.message||''),'err');
       }).catch(()=>{});
       setTimeout(()=>location.reload(),2000);}
@@ -2679,8 +2730,8 @@ window.onbeforeunload=function(){sessionStorage.setItem('scrollY',window.scrollY
 		len(allMedia), mediaFilterOptions, strings.Join(mediaRows, ""), // media tab
 		len(tasks), nextStartUnix, queuedDownloads, runningDownloads, pausedUntilUnix, html.EscapeString(pauseReason), strings.Join(taskRows, ""), // tasks tab
 		len(schedules), strings.Join(schedRows, ""), // schedules tab
-		ckLoginWarning,                                // cookies tab: login warning banner
-		ckStatusBadge, ckPathDisplay, ckSize, ckMtime, // cookies tab: status, path, size, mtime
+		ckLoginWarning,                                                     // cookies tab: login warning banner
+		ckStatusBadge, ckPathDisplay, ckSize, ckMtime, a.cookieCheckNote(), // cookies tab: status, path, size, mtime, last check
 		autoRefreshJS, // auto-refresh if running tasks
 	)))
 }

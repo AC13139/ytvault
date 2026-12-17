@@ -28,7 +28,7 @@ Self-hosted YouTube archive system. Add channels, playlists, or individual video
 - **Downloading** — downloads video+audio merged to MP4 via `ffmpeg`
 - **Interrupted downloads** — a download that is cut off keeps the bytes it fetched; the task continues from them on its own (up to *Max resume times*, three by default) or on demand with **Resume**. A task that continues goes to the front of the download queue, so it does not wait behind everything that was queued after it. The queue is rebuilt when the app starts, so a restart does not lose the tasks that were waiting for their turn
 - **Refused sessions** — when YouTube refuses the session as a bot, the queue pauses for a few minutes and the task is tried again afterwards (up to *Max bot-check retries*, three by default). A block that lasts a few minutes is not a failure, and the videos that failed during it often go through after it
-- **Stale cookies** — the account cookies the browser rotated are no longer accepted. The app says so instead of blaming the video, and the task that could not be fetched waits for a new export. The queue goes on: yt-dlp still fetches what a guest may see, so the throughput does not depend on how long the cookies last
+- **Stale cookies** — the account cookies the browser rotated are no longer accepted. The app says so instead of blaming the video, and the download is tried once more as a guest: a video that anybody may watch is fetched that way, and only a video that really needs the account waits for a new export. The queue goes on either way. The check of the cookies is a hint, not a gate: when it cannot be made (an exit where YouTube cannot be reached), the app says what failed and the queue keeps working. The tasks that wait for the cookies go on when the file is exported again, or when you press **I confirmed the cookies are new**
 - **Scheduler** — set per-source intervals (1h–1 week); auto-download newly found videos
 - **Media management** — pin videos, per-source retention policies, auto-cleanup
 - **Series mode (Emby / Jellyfin)** — organize downloads as TV shows: `Series/<name>/Season …/` folders, `tvshow.nfo` + episode `.nfo` metadata, thumbnails, year/month/week seasons, stable date-based episode numbers, and a one-time migration for existing libraries
@@ -245,9 +245,10 @@ Overview of recurring scan schedules.
 
 Manage YouTube authentication cookies.
 
-- Status indicator: Valid (green) / Expired (amber) / Missing (red)
+- Status indicator: Valid (green) / Expired (amber) / Missing (red), and *Check failed* when the check could not be made — that is not a verdict about the cookies, and the reason is shown below the buttons
 - Upload via file picker or paste
 - **Test Now** — validates cookies against YouTube
+- **I confirmed the cookies are new** — releases the tasks that wait for new cookies, for the case that the check cannot tell that they work again
 - Browser-specific setup guides built in
 
 ### Settings
@@ -501,7 +502,8 @@ docker compose exec ytvault nfoclean --root /downloads --state /data/state.json 
 | `GET` | `/api/v1/cookies/status` | Cookie file status + validation |
 | `POST` | `/api/v1/cookies` | Upload cookies (file or raw text) |
 | `DELETE` | `/api/v1/cookies` | Delete cookies file |
-| `POST` | `/api/v1/cookies/validate` | Validate cookies against YouTube |
+| `POST` | `/api/v1/cookies/validate` | Validate cookies against YouTube (`stale` says the cookies are rotated, `failed` says the check could not be made — then `valid` is not in the answer at all, because the check says nothing about the cookies) |
+| `POST` | `/api/v1/cookies/assume-valid` | Release the tasks that wait for new cookies (you say that the cookies are new) |
 
 ### Config & Search
 
