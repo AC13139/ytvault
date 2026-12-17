@@ -130,8 +130,16 @@ type Task struct {
 	// DeferAttempts counts the postponements of this task. The task is
 	// given up on once the count is over the limit, so that it does not
 	// talk to YouTube for ever (Issue #76).
-	DeferAttempts int       `json:"deferAttempts,omitempty"`
-	CreatedAt     time.Time `json:"createdAt"`
+	DeferAttempts int `json:"deferAttempts,omitempty"`
+	// DeferredAt is the moment the task was postponed the last time. It
+	// is what the queue compares the cookies against: a task that waits
+	// for new cookies goes on when they were exported after this moment
+	// (Issue #91).
+	//
+	// It is zero for tasks that were stored before this field existed;
+	// their UpdatedAt says when they were postponed.
+	DeferredAt time.Time `json:"deferredAt,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
 	// UpdatedAt is the moment the status last changed. It is zero for
 	// tasks that were stored before this field existed.
 	UpdatedAt   time.Time  `json:"updatedAt"`

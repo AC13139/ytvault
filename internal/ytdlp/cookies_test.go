@@ -188,3 +188,70 @@ func TestWithCookieCopyPointsAtACopy(t *testing.T) {
 		t.Fatalf("the copy does not hold the cookies: %q", data)
 	}
 }
+
+// fakeStderrYTDLP puts a yt-dlp at the front of PATH that always fails
+// with the given text on stderr.
+func fakeStderrYTDLP(t *testing.T, stderr string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo \"$FAKE_YTDLP_STDERR\" >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_YTDLP_STDERR", stderr)
+}
+
+// TestTheCheckThatFailedIsNotAVerdictAboutTheCookies: a route that is
+// cut off makes the check fail, and that says nothing about the cookies.
+// The verdict has to tell the two apart, or a queue waits for cookies
+// that are fine (Issue #91).
+func TestTheCheckThatFailedIsNotAVerdictAboutTheCookies(t *testing.T) {
+	fakeStderrYTDLP(t, "WARNING: [youtube] [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol")
+
+	cookies := filepath.Join(t.TempDir(), "cookies.txt")
+	original := "# Netscape HTTP Cookie File\n" +
+		".youtube.com\tTRUE\t/\tTRUE\t1799999999\tSID\tlogin-value\n"
+	if err := os.WriteFile(cookies, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	verdict := CheckCookieFile(t.Context(), cookies)
+	if verdict.Stale {
+		t.Fatalf("the check failed, but the cookies were called stale: %+v", verdict)
+	}
+	if verdict.Valid {
+		t.Fatalf("the check failed, but the cookies were called valid: %+v", verdict)
+	}
+	if !verdict.Failed {
+		t.Fatalf("the failed check is not marked as failed: %+v", verdict)
+	}
+	// The reason belongs to the user: it is what tells them that their
+	// cookies are not the problem.
+	if !strings.Contains(verdict.Message, "SSL") {
+		t.Fatalf("the message does not carry the reason: %q", verdict.Message)
+	}
+}
+
+// TestTheCheckNamesTheRotatedCookies: a check that gets through and hears
+// that the cookies are no longer valid is a verdict about the cookies.
+func TestTheCheckNamesTheRotatedCookies(t *testing.T) {
+	fakeStderrYTDLP(t, "WARNING: [youtube] The provided YouTube account cookies are no longer valid.")
+
+	cookies := filepath.Join(t.TempDir(), "cookies.txt")
+	original := "# Netscape HTTP Cookie File\n" +
+		".youtube.com\tTRUE\t/\tTRUE\t1799999999\tSID\tlogin-value\n"
+	if err := os.WriteFile(cookies, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	verdict := CheckCookieFile(t.Context(), cookies)
+	if !verdict.Stale {
+		t.Fatalf("the rotated cookies are not named: %+v", verdict)
+	}
+	if verdict.Failed {
+		t.Fatalf("the check got through, so it did not fail: %+v", verdict)
+	}
+}

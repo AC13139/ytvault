@@ -43,11 +43,18 @@ func (f formatInfo) hasAudio() bool { return f.ACodec != "" && f.ACodec != "none
 // the list is the list the download was refused from. The pacing of the
 // download path is kept: this is one more request to YouTube, and a burst
 // of them is what gets a session limited for an hour (Issue #28).
-func listFormats(ctx context.Context, videoURL, client string) ([]formatInfo, error) {
+func listFormats(ctx context.Context, videoURL, client string, guest bool) ([]formatInfo, error) {
 	if err := yt.ValidateYouTubeURL(videoURL); err != nil {
 		return nil, fmt.Errorf("invalid video url: %w", err)
 	}
 	args := downloadArgs()
+	if guest {
+		// The list is asked for as a guest, like the download it belongs
+		// to: a run that carries the account cookies would talk to
+		// YouTube with the very session that was just refused
+		// (Issue #90).
+		args = withoutCookies(args)
+	}
 	if client != "" {
 		args = append(args, "--extractor-args", "youtube:player_client="+client)
 	}

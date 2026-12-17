@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"ytvault/internal/yt"
 )
@@ -72,6 +73,17 @@ func copyCookieFile(src string) (string, func(), error) {
 	return dst, cleanup, nil
 }
 
+// carriesCookies tells whether the arguments hand the cookie file of the
+// user to yt-dlp.
+func carriesCookies(args []string, cp string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--cookies" && args[i+1] == cp {
+			return true
+		}
+	}
+	return false
+}
+
 // withoutCookies returns the arguments without the --cookies pair, so that
 // a caller can hand yt-dlp the file it wants it to work on.
 func withoutCookies(args []string) []string {
@@ -96,6 +108,13 @@ func withoutCookies(args []string) []string {
 func withCookieCopy(args []string) ([]string, func()) {
 	cp := cookiesPath()
 	if cp == "" {
+		return args, func() {}
+	}
+	if !carriesCookies(args, cp) {
+		// The run does not use the cookies of the user — a run as a
+		// guest, or a check that works on a copy of its own. There is
+		// nothing to protect, and the jar of the user is not copied
+		// around for nothing.
 		return args, func() {}
 	}
 	dst, cleanup, err := cookiesCopy()
@@ -657,6 +676,22 @@ const defaultVideoFormat = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+best
 // does not offer the requested format is retried with a format it does
 // offer.
 func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoFormat string) (string, error) {
+	return download(ctx, videoURL, outputDir, filenameTemplate, videoFormat, false)
+}
+
+// DownloadGuest downloads a single video without the account cookies.
+//
+// The account cookies are not needed for a video that anybody may watch:
+// a session the browser rotated must not keep such a video from being
+// fetched (Issue #90). Only a video that really needs the account — a
+// members-only or a private one — is out of reach this way.
+func DownloadGuest(ctx context.Context, videoURL, outputDir, filenameTemplate, videoFormat string) (string, error) {
+	return download(ctx, videoURL, outputDir, filenameTemplate, videoFormat, true)
+}
+
+// download runs a download, either with the account cookies or as a
+// guest.
+func download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoFormat string, guest bool) (string, error) {
 	// The URL is a positional argument to yt-dlp. A value starting with
 	// "-" would be parsed as an option instead of a URL.
 	if strings.HasPrefix(strings.TrimSpace(videoURL), "-") {
@@ -670,7 +705,7 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 	}
 	template := filepath.Join(outputDir, filenameTemplate)
 
-	out, stderr, err := runYTDLP(ctx, downloadArgsFor(videoURL, template, "", videoFormat))
+	out, stderr, err := runYTDLP(ctx, downloadArgsFor(videoURL, template, "", videoFormat, guest))
 	if err == nil {
 		return printedPath(out)
 	}
@@ -679,7 +714,7 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 	client := fallbackClient(kind)
 	if client != "" {
 		log.Printf("ytdlp: %s, retrying with player client %s", kind, client)
-		out, stderr, err = runYTDLP(ctx, downloadArgsFor(videoURL, template, client, videoFormat))
+		out, stderr, err = runYTDLP(ctx, downloadArgsFor(videoURL, template, client, videoFormat, guest))
 		if err == nil {
 			return printedPath(out)
 		}
@@ -691,7 +726,7 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 	// the same for every player client, and a selector that is right for
 	// most videos is wrong for some.
 	if kind == KindFormatUnavailable {
-		path, ferr := retryWithAvailableFormat(ctx, videoURL, template, client, videoFormat)
+		path, ferr := retryWithAvailableFormat(ctx, videoURL, template, client, videoFormat, guest)
 		if ferr == nil {
 			return path, nil
 		}
@@ -722,8 +757,14 @@ func Download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 // the URL are the same for every attempt, so a retry cannot produce a
 // second file for the same video: the format is refused before anything is
 // downloaded.
-func downloadArgsFor(videoURL, template, client, videoFormat string) []string {
+func downloadArgsFor(videoURL, template, client, videoFormat string, guest bool) []string {
 	args := downloadArgs()
+	if guest {
+		// The run is made as a guest: the account cookies are not handed
+		// to yt-dlp at all, so a session the browser rotated cannot spoil
+		// the run (Issue #90).
+		args = withoutCookies(args)
+	}
 	if client != "" {
 		args = append(args, "--extractor-args", "youtube:player_client="+client)
 	}
@@ -747,8 +788,8 @@ func downloadArgsFor(videoURL, template, client, videoFormat string) []string {
 // The formats are listed with the same session and the same player client
 // as the download that was refused, so the list is the list the download
 // was refused from.
-func retryWithAvailableFormat(ctx context.Context, videoURL, template, client, usedFormat string) (string, error) {
-	formats, err := listFormats(ctx, videoURL, client)
+func retryWithAvailableFormat(ctx context.Context, videoURL, template, client, usedFormat string, guest bool) (string, error) {
+	formats, err := listFormats(ctx, videoURL, client, guest)
 	if err != nil {
 		return "", err
 	}
@@ -757,7 +798,7 @@ func retryWithAvailableFormat(ctx context.Context, videoURL, template, client, u
 		return "", fmt.Errorf("the video offers no usable format")
 	}
 	log.Printf("ytdlp: format %q is not available for %q, retrying with %q", usedFormat, videoURL, selector)
-	out, stderr, err := runYTDLP(ctx, downloadArgsFor(videoURL, template, client, selector))
+	out, stderr, err := runYTDLP(ctx, downloadArgsFor(videoURL, template, client, selector, guest))
 	if err != nil {
 		return "", NewError(Classify(stderr), stderr, err)
 	}
@@ -788,25 +829,10 @@ func printedPath(out string) (string, error) {
 }
 
 // ValidateCookies checks whether the cookies file at the given path allows
-// authenticated YouTube access. It attempts to fetch the user's watch history,
-// which requires valid authentication. Returns nil if valid, an error otherwise.
+// authenticated YouTube access. Returns nil if valid, an error otherwise.
 func ValidateCookies(cookiesFile string) error {
-	_, _, err := validateCookies(cookiesFile)
+	_, _, err := validateCookies(context.Background(), cookiesFile)
 	return err
-}
-
-// CheckCookies reports whether the cookies file still authenticates, and
-// what yt-dlp said about them (Issue #75).
-//
-// The output matters as much as the exit code: yt-dlp says that the
-// account cookies are no longer valid in a warning, and it may go on to
-// fetch the page as a guest.
-func CheckCookies(cookiesFile string) (valid bool, output string) {
-	ok, out, err := validateCookies(cookiesFile)
-	if err != nil {
-		return false, out
-	}
-	return ok, out
 }
 
 // CookieVerdict is what one check of the account cookies found.
@@ -819,43 +845,153 @@ type CookieVerdict struct {
 	// Stale says that the browser rotated them: yt-dlp says so in a
 	// warning and carries on as a guest.
 	Stale bool
+	// Failed says that the check could not be made. It says nothing
+	// about the cookies: a route that is cut off is not a cookie that
+	// is bad (Issue #91).
+	Failed bool
 	// Message is the sentence for the view.
 	Message string
 	// Output is what yt-dlp said, so that a caller can classify it.
 	Output string
+	// At is when the check began. What it found holds from then on: a
+	// check that began before a task was postponed says nothing about
+	// the cookies after it (Issue #91).
+	At time.Time
 }
 
 // CheckCookieFile checks the account cookies once and says what it found.
 //
 // The check is the same one the worker does before it hands a video to
 // yt-dlp, so the two never contradict each other (Issue #83).
-func CheckCookieFile(cookiesFile string) CookieVerdict {
-	valid, out := CheckCookies(cookiesFile)
+//
+// A check that could not be made is a check that failed, not a check that
+// found bad cookies: the two must never be the same answer, or a route
+// that is cut off keeps the queue waiting for cookies that are fine
+// (Issue #91).
+func CheckCookieFile(ctx context.Context, cookiesFile string) CookieVerdict {
+	started := time.Now()
+	valid, out, err := validateCookies(ctx, cookiesFile)
 	switch {
 	case CookieInvalid(out):
 		return CookieVerdict{
 			Stale:   true,
 			Message: "cookies 已失效（浏览器把它们轮转了），请重新导出 cookies。",
 			Output:  out,
+			At:      started,
 		}
-	case valid:
+	case err == nil && valid:
 		return CookieVerdict{
 			Valid:   true,
 			Message: "cookies 有效。",
 			Output:  out,
+			At:      started,
 		}
 	default:
+		reason := checkFailureReason(out)
+		if reason == "" && err != nil {
+			reason = err.Error()
+		}
 		return CookieVerdict{
-			Message: "cookies 的检查失败了。",
+			Failed:  true,
+			Message: "cookies 的检查没能完成（这不代表 cookies 失效）：" + reason,
 			Output:  out,
+			At:      started,
 		}
 	}
 }
 
+// checkFailureReason says what made the check fail, in the words of
+// yt-dlp.
+//
+// The reason is what the user needs: "the check failed" says nothing
+// about a route that is cut off, and the reason tells them whether their
+// cookies are the problem at all (Issue #91).
+//
+// The error line says what went wrong and the warning around it often
+// carries the cause — the SSL error of a cut-off route is a warning.
+func checkFailureReason(out string) string {
+	text := strings.TrimSpace(out)
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	errorLine := ""
+	warningLine := ""
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(line, "ERROR:"):
+			errorLine = line
+		case strings.HasPrefix(line, "WARNING:") && warningLine == "":
+			// The first warning is the one that names the cause; the
+			// ones after it repeat it.
+			warningLine = line
+		}
+	}
+	switch {
+	case errorLine != "" && warningLine != "":
+		return clipLine(errorLine, 300) + " | " + clipLine(warningLine, 300)
+	case errorLine != "":
+		return clipLine(errorLine, 400)
+	case warningLine != "":
+		return clipLine(warningLine, 400)
+	}
+	// Nothing that yt-dlp marked: the last line is what it said.
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return clipLine(line, 400)
+		}
+	}
+	return ""
+}
+
+// clipLine shortens a line for a message a user reads, keeping its
+// beginning and its end.
+//
+// The beginning says what happened and the end says where it happened:
+// a line that is cut at the end alone loses the half that names the
+// reason.
+func clipLine(line string, max int) string {
+	if len(line) <= max {
+		return line
+	}
+	half := max / 2
+	head := half
+	for head > 0 && !utf8.RuneStart(line[head]) {
+		head--
+	}
+	tail := len(line) - half
+	for tail < len(line) && !utf8.RuneStart(line[tail]) {
+		tail++
+	}
+	return line[:head] + " … " + line[tail:]
+}
+
+// cookieCheckVideo is the video the check of the account cookies looks at.
+//
+// It is a plain watch page and not an account page: the account pages go
+// through the youtube:tab extractor, which needs a route that many exits
+// do not have — the check then dies with an SSL error and says nothing
+// about the cookies (Issue #91). "Me at the zoo" is the first video on
+// YouTube and does not go away.
+const cookieCheckVideo = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+// cookieCheckTimeout is how long the check may take.
+//
+// A route that is cut off makes yt-dlp retry three times before it gives
+// up, and that takes longer than the 15 seconds the check had: every
+// check ended in "the check failed" instead of an answer about the
+// cookies (Issue #91).
+const cookieCheckTimeout = 60 * time.Second
+
 // validateCookies runs the check and returns whether it worked, what
 // yt-dlp said, and the failure when there was one.
-func validateCookies(cookiesFile string) (bool, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+func validateCookies(ctx context.Context, cookiesFile string) (bool, string, error) {
+	if err := yt.ValidateYouTubeURL(cookieCheckVideo); err != nil {
+		return false, "", fmt.Errorf("the url of the cookie check is not a youtube url: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, cookieCheckTimeout)
 	defer cancel()
 
 	// The check works on a copy of the cookie file. yt-dlp writes its jar
@@ -868,24 +1004,29 @@ func validateCookies(cookiesFile string) (bool, string, error) {
 	}
 	defer cleanupCopy()
 
+	// The warnings are not suppressed: the one that says the account
+	// cookies are no longer valid is the answer the check is after
+	// (Issue #84).
 	args := append(withoutCookies(baseArgs()),
 		"--cookies", scratch,
 		"--skip-download",
-		"--flat-playlist",
-		"-J",
-		"--playlist-items", "1",
-		"https://www.youtube.com/feed/history",
+		"--print", "%(id)s",
+		cookieCheckVideo,
 	)
 	cmd, cleanup := ytdlpCmd(ctx, args)
 	defer cleanup()
 	out, err := cmd.CombinedOutput()
 	text := string(out)
 	if err != nil {
-		msg := strings.TrimSpace(text)
-		if msg == "" {
-			return false, text, fmt.Errorf("yt-dlp validation failed: %w", err)
+		reason := checkFailureReason(text)
+		if reason == "" {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				reason = fmt.Sprintf("检查超时：yt-dlp 在 %s 内没有回答", cookieCheckTimeout)
+			} else {
+				reason = fmt.Sprintf("yt-dlp 没有回答：%v", err)
+			}
 		}
-		return false, text, fmt.Errorf("%s", msg)
+		return false, text, fmt.Errorf("%s: %w", reason, err)
 	}
 	return true, text, nil
 }

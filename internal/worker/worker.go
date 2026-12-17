@@ -68,10 +68,23 @@ type Worker struct {
 	cookieState cookieState
 	// cookieCheckMsg is what that check said.
 	cookieCheckMsg string
+	// cookieCheckErr is why the last check could not be made, if it
+	// could not. A check that failed says nothing about the cookies
+	// (Issue #91).
+	cookieCheckErr string
+	// cookieOverrideAt is when the user said that the account cookies
+	// are new. It releases the tasks that wait for them (Issue #91).
+	cookieOverrideAt time.Time
+	// cookieOKAt is when a check last found the account cookies working.
+	// A task that was postponed before that moment may run (Issue #91).
+	cookieOKAt time.Time
 	// checkRunning tells whether a check of the cookies is running, and
 	// checkPending whether another one is wanted (Issue #75).
 	checkRunning bool
 	checkPending bool
+	// checkCancel ends the check that is running, so that a worker that
+	// stops does not leave a yt-dlp behind (Issue #91).
+	checkCancel context.CancelFunc
 	// watcherRunning tells whether the watcher that keeps an eye on the
 	// session is running, and watcherStop is what ends it.
 	watcherRunning bool
@@ -697,6 +710,14 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 		w.removeVideoPartials(item.VideoID)
 	}
 	filePath, err := ytdlp.Download(ctx, item.URL, w.downloadDir, tmpl, cfg.VideoFormat)
+	if err != nil && isCookieInvalid(err) {
+		// The account cookies were refused. A video that anybody may
+		// watch is still there for a guest, so the download is tried
+		// once without them before the task waits for a new export
+		// (Issue #90).
+		w.noteCookieInvalid()
+		filePath, err = w.downloadAsGuest(ctx, item, tmpl, cfg.VideoFormat)
+	}
 	if err != nil {
 		dlErr := fmt.Errorf("download %s: %w", item.URL, err)
 		_ = w.store.UpdateMediaItemFailure(item.ID, models.MediaItemStatusFailed, "", failureCode(dlErr), dlErr.Error())
@@ -712,6 +733,60 @@ func (w *Worker) runDownload(ctx context.Context, task models.Task) (err error) 
 	// strikes of the pauses it caused are cleared (Issue #76).
 	w.noteDownloadSucceeded()
 	return w.store.UpdateMediaItemStatus(item.ID, models.MediaItemStatusDone, filePath, "", fileSize)
+}
+
+// downloadAsGuest downloads a video without the account cookies.
+//
+// The account cookies were refused. A video that anybody may watch is
+// still there for a guest, so it is tried once without them: only a video
+// that really needs the account — a members-only or a private one — waits
+// for a new export of the cookies (Issue #90).
+//
+// The failure that is reported is the one of the guest attempt, except
+// when the guest is refused the video as well: then the account is what
+// is missing, and the task waits for new cookies.
+func (w *Worker) downloadAsGuest(ctx context.Context, item models.MediaItem, tmpl, format string) (string, error) {
+	path, err := ytdlp.DownloadGuest(ctx, item.URL, w.downloadDir, tmpl, format)
+	if err == nil {
+		log.Printf("worker: the video was fetched as a guest; the account cookies were refused")
+		return path, nil
+	}
+	if needsTheAccount(err) {
+		// The video needs the account after all: the account is what is
+		// missing, and the task waits for new cookies.
+		log.Printf("worker: the video needs the account as well; the task waits for new cookies")
+		return "", ytdlp.NewError(ytdlp.KindCookieInvalid, ytdlp.StderrOf(err), err)
+	}
+	return "", err
+}
+
+// needsTheAccount tells whether a guest was refused a video that only the
+// account may see.
+//
+// A video that is really gone is not such a video: it is gone for
+// everybody, and waiting for new cookies would not bring it back
+// (Issue #90).
+func needsTheAccount(err error) bool {
+	kind, ok := ytdlp.KindOf(err)
+	if !ok {
+		return false
+	}
+	switch kind {
+	case ytdlp.KindAuth, ytdlp.KindAgeGate:
+		// The age gate is answered from the session: a guest gets it
+		// as well, and waits for the cookies.
+		return true
+	case ytdlp.KindUnavail:
+		return !ytdlp.VideoIsGone(ytdlp.StderrOf(err))
+	}
+	return false
+}
+
+// isCookieInvalid tells whether a failure is the account cookies being
+// refused (Issue #75).
+func isCookieInvalid(err error) bool {
+	kind, ok := ytdlp.KindOf(err)
+	return ok && kind == ytdlp.KindCookieInvalid
 }
 
 // downloadPoster downloads an image from url and saves it to destPath.

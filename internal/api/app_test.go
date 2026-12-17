@@ -607,3 +607,55 @@ func TestTheCookieCheckSaysTheValidCookiesAreValid(t *testing.T) {
 		t.Fatalf("the queue does not agree with the check: valid=%v known=%v", valid, known)
 	}
 }
+
+// TestTheUserCanSayTheCookiesAreNew: the check of the cookies can fail on
+// an exit where the check itself cannot be made, and then nobody can tell
+// the queue that the cookies are good again. The button in the view is
+// the way out (Issue #91).
+func TestTheUserCanSayTheCookiesAreNew(t *testing.T) {
+	fakeCookieYTDLP(t, true)
+
+	app := newTestApp(t)
+	cookies := ".youtube.com\tTRUE\t/\tFALSE\t0\tSID\tsession\n"
+	if err := os.WriteFile(app.cookiesPath, []byte(cookies), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The check says that the cookies are no longer valid.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cookies/validate", nil)
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("validate status = %d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Valid  bool   `json:"valid"`
+		Stale  bool   `json:"stale"`
+		Failed bool   `json:"failed"`
+		Msg    string `json:"message"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Stale {
+		t.Fatalf("the rotated cookies are not reported as stale: %+v", resp)
+	}
+	if resp.Failed {
+		t.Fatalf("the check got through, so it did not fail: %+v", resp)
+	}
+
+	// The user says that the cookies are new.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cookies/assume-valid", nil)
+	w = httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("assume-valid status = %d body=%s", w.Code, w.Body.String())
+	}
+
+	// The queue does not claim the cookies are stale any more: it waits
+	// for the next download to say the truth.
+	valid, known, message := app.worker.CookieStatus()
+	if known {
+		t.Fatalf("the queue still calls the cookies stale: valid=%v message=%q", valid, message)
+	}
+}
