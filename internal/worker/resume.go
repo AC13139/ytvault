@@ -41,6 +41,10 @@ const maxAutoResumes = store.DefaultMaxResumeTimes
 var resumableFailures = map[string]bool{
 	"network":          true,
 	"execution_failed": true,
+	// A download the watchdog cancelled because it stopped fetching
+	// bytes continues from them like one that was cut off mid-transfer
+	// (Issue #77).
+	"stalled": true,
 }
 
 // stagingDir returns the private directory a task downloads into.

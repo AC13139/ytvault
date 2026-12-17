@@ -218,7 +218,20 @@ type Config struct {
 	// MaxBotCheckRetries is how often a task is postponed after YouTube
 	// refused the session before it is given up. 0 means "not set" and
 	// falls back to the default (Issue #76).
-	MaxBotCheckRetries int             `json:"maxBotCheckRetries,omitempty"`
+	MaxBotCheckRetries int `json:"maxBotCheckRetries,omitempty"`
+	// StallTimeoutMinutes is how long a download may go without fetching
+	// any new bytes before the watchdog cancels it so that it continues
+	// from what it already has (Issue #77). 0 means "not set" and falls
+	// back to the default.
+	StallTimeoutMinutes int `json:"stallTimeoutMinutes,omitempty"`
+	// AdaptiveInterval stretches the download interval when the recent
+	// attempts fail often. nil means "not set", which is on: the setting
+	// is off only when it was turned off (Issue #78).
+	AdaptiveInterval *bool `json:"adaptiveInterval,omitempty"`
+	// AdaptiveWindowSize is how many recent download attempts the failure
+	// rate is measured over. 0 means "not set" and falls back to the
+	// default (Issue #78).
+	AdaptiveWindowSize int             `json:"adaptiveWindowSize,omitempty"`
 	Series             *SeriesSettings `json:"series,omitempty"` // global series defaults; nil = disabled
 }
 

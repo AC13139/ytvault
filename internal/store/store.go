@@ -1369,6 +1369,34 @@ const (
 	MaxBotCheckRetriesLimit = 10
 )
 
+// Bounds of the watchdog of a stalled download (Issue #77).
+const (
+	// DefaultStallTimeoutMinutes is how long the watchdog waited before
+	// the setting existed.
+	DefaultStallTimeoutMinutes = 10
+	// MinStallTimeoutMinutes is the shortest wait the settings page
+	// offers: yt-dlp may spend a minute and a half on the player
+	// response and the format listing before the first byte arrives, so
+	// a shorter wait would cancel a download that is merely starting.
+	MinStallTimeoutMinutes = 3
+	// MaxStallTimeoutMinutes is the longest wait: a download that holds
+	// the slot for two hours without a byte is not going to finish.
+	MaxStallTimeoutMinutes = 120
+)
+
+// Bounds of the adaptive download interval (Issue #78).
+const (
+	// DefaultAdaptiveWindowSize is how many recent attempts the failure
+	// rate is measured over when the setting does not say otherwise.
+	DefaultAdaptiveWindowSize = 20
+	// MinAdaptiveWindowSize is the shortest window the settings page
+	// offers: a shorter one reacts to every single failure.
+	MinAdaptiveWindowSize = 5
+	// MaxAdaptiveWindowSize is the longest window: a longer one takes too
+	// long to notice that the failures stopped.
+	MaxAdaptiveWindowSize = 100
+)
+
 // Folder naming presets (yt-dlp output template fragments)
 var FolderPresets = map[string]string{
 	"channel":       "%(uploader,channel,id)s",
@@ -1436,6 +1464,8 @@ func (s *Store) GetConfig() models.Config {
 			DownloadIntervalSeconds: DefaultDownloadIntervalSeconds,
 			MaxResumeTimes:          DefaultMaxResumeTimes,
 			MaxBotCheckRetries:      DefaultMaxBotCheckRetries,
+			StallTimeoutMinutes:     DefaultStallTimeoutMinutes,
+			AdaptiveWindowSize:      DefaultAdaptiveWindowSize,
 		}
 		c.Series = defaultSeriesSettings()
 		return c
@@ -1481,6 +1511,22 @@ func (s *Store) GetConfig() models.Config {
 	}
 	if c.MaxBotCheckRetries > MaxBotCheckRetriesLimit {
 		c.MaxBotCheckRetries = MaxBotCheckRetriesLimit
+	}
+	// A stored config without the stall timeout keeps the wait the
+	// watchdog used before the setting existed (Issue #77).
+	if c.StallTimeoutMinutes <= 0 {
+		c.StallTimeoutMinutes = DefaultStallTimeoutMinutes
+	}
+	if c.StallTimeoutMinutes > MaxStallTimeoutMinutes {
+		c.StallTimeoutMinutes = MaxStallTimeoutMinutes
+	}
+	// A stored config without the window size keeps the window the
+	// default uses (Issue #78).
+	if c.AdaptiveWindowSize <= 0 {
+		c.AdaptiveWindowSize = DefaultAdaptiveWindowSize
+	}
+	if c.AdaptiveWindowSize > MaxAdaptiveWindowSize {
+		c.AdaptiveWindowSize = MaxAdaptiveWindowSize
 	}
 	c.Series = applySeriesDefaults(c.Series)
 	return c
@@ -1550,6 +1596,22 @@ func (s *Store) UpdateConfig(cfg models.Config) error {
 	}
 	if cfg.MaxBotCheckRetries > MaxBotCheckRetriesLimit {
 		cfg.MaxBotCheckRetries = MaxBotCheckRetriesLimit
+	}
+	// The stall timeout is clamped here as well as on read, so the file
+	// holds the value the watchdog will actually use (Issue #77).
+	if cfg.StallTimeoutMinutes <= 0 {
+		cfg.StallTimeoutMinutes = DefaultStallTimeoutMinutes
+	}
+	if cfg.StallTimeoutMinutes > MaxStallTimeoutMinutes {
+		cfg.StallTimeoutMinutes = MaxStallTimeoutMinutes
+	}
+	// The window size is clamped here as well as on read, so the file
+	// holds the value the worker will actually use (Issue #78).
+	if cfg.AdaptiveWindowSize <= 0 {
+		cfg.AdaptiveWindowSize = DefaultAdaptiveWindowSize
+	}
+	if cfg.AdaptiveWindowSize > MaxAdaptiveWindowSize {
+		cfg.AdaptiveWindowSize = MaxAdaptiveWindowSize
 	}
 	s.state.Config = &cfg
 	return s.saveLocked()

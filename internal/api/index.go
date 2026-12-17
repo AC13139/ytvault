@@ -712,6 +712,14 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 				statusCell += ` <span class="src-meta" style="font-size:11px" title="YouTube limited this session. The queue waits for it to cool down.">rate-limited</span>`
 			case "unavailable":
 				statusCell += ` <span class="src-meta" style="font-size:11px" title="The video is gone: private, deleted or members-only. There is nothing to retry.">unavailable</span>`
+			case "stalled":
+				hint := "no progress"
+				if t.PartialBytes > 0 {
+					hint = "no progress — Resume"
+				}
+				statusCell += fmt.Sprintf(` <span class="src-meta" style="font-size:11px" title="The download made no progress; retry it to try again.">%s</span>`, hint)
+			case "no_formats":
+				statusCell += ` <span class="src-meta" style="font-size:11px" title="The session got no usable format list (only storyboards or none). Usually the session or the exit was throttled; try again later.">no usable formats</span>`
 			}
 		}
 		// A task that waits for a session that has cooled down is not
@@ -1592,6 +1600,32 @@ tr[data-status="queued"] td{opacity:0.6}
       </select>
     </div>
     <p class="src-meta" style="margin:0 0 10px 0">How often a task that YouTube refused as a bot is put back into the queue after the session has cooled down. The block lasts a few minutes and the video often goes through after it — but a session that is refused over and over gets worse, so the task is given up after this many tries.</p>
+    <div class="form-row">
+      <label>Stall timeout</label>
+      <select id="cfg-stall">
+        <option value="5">5 minutes</option>
+        <option value="10">10 minutes</option>
+        <option value="20">20 minutes</option>
+        <option value="30">30 minutes</option>
+        <option value="60">1 hour</option>
+      </select>
+    </div>
+    <p class="src-meta" style="margin:0 0 10px 0">A download that fetches no new bytes for this long is cancelled and continues from what it already has on disk, instead of holding the download slot forever. A download that is merely slow is left alone.</p>
+    <div style="margin:10px 0 8px 0;padding:12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:10px">
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;margin-bottom:8px">
+        <input type="checkbox" id="cfg-adaptive" style="width:auto;margin:0" checked> Adaptive download interval (slow down when recent attempts fail often)
+      </label>
+      <div class="form-row" style="margin:0">
+        <label>Failure window</label>
+        <select id="cfg-adaptive-window">
+          <option value="10">10 attempts</option>
+          <option value="20">20 attempts</option>
+          <option value="50">50 attempts</option>
+          <option value="100">100 attempts</option>
+        </select>
+      </div>
+      <p class="src-meta" style="margin:6px 0 0 0">The interval is multiplied by 2 when more than 5% of the recent download attempts failed, and by 4 above 30%. Rate limits, bot checks and stale cookies stay out of the window — they have their own pauses. The state lives in memory and starts fresh after a restart.</p>
+    </div>
     <div class="form-row">
       <label>Default retention</label>
       <select id="cfg-retention">
@@ -2545,6 +2579,9 @@ async function loadConfig(){
     setSelect('cfg-interval',String(c.downloadIntervalSeconds||5));
     setSelect('cfg-maxresume',String(c.maxResumeTimes||3));
     setSelect('cfg-maxbotcheck',String(c.maxBotCheckRetries||3));
+    setSelect('cfg-stall',String(c.stallTimeoutMinutes||10));
+    setSelect('cfg-adaptive-window',String(c.adaptiveWindowSize||20));
+    document.getElementById('cfg-adaptive').checked=c.adaptiveInterval!==false;
     setSelect('cfg-retention',String(c.defaultRetentionDays||0));
     document.getElementById('cfg-pl-folder').checked=c.playlistFolderOverride!==false;
     document.getElementById('cfg-pl-file').checked=c.playlistFileOverride!==false;
@@ -2581,6 +2618,9 @@ async function saveConfig(){
     downloadIntervalSeconds:parseInt(document.getElementById('cfg-interval').value)||5,
     maxResumeTimes:parseInt(document.getElementById('cfg-maxresume').value)||3,
     maxBotCheckRetries:parseInt(document.getElementById('cfg-maxbotcheck').value)||3,
+    stallTimeoutMinutes:parseInt(document.getElementById('cfg-stall').value)||10,
+    adaptiveInterval:document.getElementById('cfg-adaptive').checked,
+    adaptiveWindowSize:parseInt(document.getElementById('cfg-adaptive-window').value)||20,
     defaultRetentionDays:parseInt(document.getElementById('cfg-retention').value)||0,
     series:seriesConfigBody()
   };

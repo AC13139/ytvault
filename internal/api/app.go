@@ -729,6 +729,9 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		DownloadIntervalSeconds *int    `json:"downloadIntervalSeconds"`
 		MaxResumeTimes          *int    `json:"maxResumeTimes"`
 		MaxBotCheckRetries      *int    `json:"maxBotCheckRetries"`
+		StallTimeoutMinutes     *int    `json:"stallTimeoutMinutes"`
+		AdaptiveInterval        *bool   `json:"adaptiveInterval"`
+		AdaptiveWindowSize      *int    `json:"adaptiveWindowSize"`
 		Series                  *models.SeriesSettings
 	}
 	if err := json.Unmarshal(raw, &patch); err != nil {
@@ -779,6 +782,25 @@ func (a *App) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfg.MaxBotCheckRetries = *v
+	}
+	if v := patch.StallTimeoutMinutes; v != nil {
+		if *v < store.MinStallTimeoutMinutes || *v > store.MaxStallTimeoutMinutes {
+			writeError(w, http.StatusBadRequest, "invalid_stall_timeout",
+				fmt.Sprintf("stallTimeoutMinutes must be between %d and %d", store.MinStallTimeoutMinutes, store.MaxStallTimeoutMinutes))
+			return
+		}
+		cfg.StallTimeoutMinutes = *v
+	}
+	if v := patch.AdaptiveInterval; v != nil {
+		cfg.AdaptiveInterval = v
+	}
+	if v := patch.AdaptiveWindowSize; v != nil {
+		if *v < store.MinAdaptiveWindowSize || *v > store.MaxAdaptiveWindowSize {
+			writeError(w, http.StatusBadRequest, "invalid_adaptive_window",
+				fmt.Sprintf("adaptiveWindowSize must be between %d and %d", store.MinAdaptiveWindowSize, store.MaxAdaptiveWindowSize))
+			return
+		}
+		cfg.AdaptiveWindowSize = *v
 	}
 	if _, present := fields["series"]; present {
 		cfg.Series = patch.Series // may be nil (explicit null) to disable

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -144,7 +145,28 @@ func withCookieCopy(args []string) ([]string, func()) {
 // has to outlive the process that is writing to it.
 func ytdlpCmd(ctx context.Context, args []string) (*exec.Cmd, func()) {
 	args, cleanup := withCookieCopy(args)
-	return exec.CommandContext(ctx, "yt-dlp", args...), cleanup
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	// yt-dlp starts helpers of its own (ffmpeg, ffprobe, the JavaScript
+	// runtime). Killing it alone leaves them holding the pipes, and Run
+	// keeps waiting for them: a cancelled download — the user stopped it,
+	// or the watchdog did — would not return until they finish. The whole
+	// process group goes, and WaitDelay bounds the wait for anything that
+	// escapes it (Issue #77).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			// The group is gone already: that is the end that was
+			// wanted, not a failure to cancel.
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = 2 * time.Second
+	return cmd, cleanup
 }
 
 // baseArgs returns common yt-dlp arguments (JS runtime, cookies).
@@ -737,7 +759,12 @@ func download(ctx context.Context, videoURL, outputDir, filenameTemplate, videoF
 		retryKind := KindFormatUnavailable
 		retryStderr := ferr.Error()
 		var yerr *Error
-		if errors.As(ferr, &yerr) {
+		if errors.Is(ferr, errNoFormats) {
+			// The video has no usable stream at all, not a format the
+			// request asked for and the video lacks: the session could
+			// not see the formats (Issue #79).
+			retryKind = KindNoFormats
+		} else if errors.As(ferr, &yerr) {
 			if yerr.Kind != KindUnknown {
 				retryKind = yerr.Kind
 			}
@@ -795,7 +822,7 @@ func retryWithAvailableFormat(ctx context.Context, videoURL, template, client, u
 	}
 	selector := formatSelector(formats)
 	if selector == "" {
-		return "", fmt.Errorf("the video offers no usable format")
+		return "", fmt.Errorf("%w: the video offers no usable stream", errNoFormats)
 	}
 	log.Printf("ytdlp: format %q is not available for %q, retrying with %q", usedFormat, videoURL, selector)
 	out, stderr, err := runYTDLP(ctx, downloadArgsFor(videoURL, template, client, selector, guest))

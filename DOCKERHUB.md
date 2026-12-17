@@ -132,7 +132,7 @@ Set up recurring scans. Edit interval, date filter, and auto-download inline —
 Upload and validate YouTube cookies. Status indicator shows Valid/Expired/Missing, and *Check failed* when the check could not be made — that is not a verdict about the cookies, and the reason is shown below the buttons. **I confirmed the cookies are new** releases the tasks that wait for a new export. Browser-specific setup guides included.
 
 ### Settings
-Choose theme (YouTube 2026 or Classic), configure download templates, video quality, concurrent downloads, the download interval between two yt-dlp runs, how often a cut-off download continues on its own, how often a task that YouTube refused as a bot is retried after the session cools down, and default retention policy.
+Choose theme (YouTube 2026 or Classic), configure download templates, video quality, concurrent downloads, the download interval between two yt-dlp runs (with an adaptive multiplier when recent attempts fail often), how often a cut-off download continues on its own, how long a download may stall before the watchdog cancels it so it resumes, how often a task that YouTube refused as a bot is retried after the session cools down, and default retention policy.
 
 ## Links
 
