@@ -156,6 +156,14 @@ go run ./apps/api
 2. Run: `yt-dlp --cookies-from-browser safari --cookies cookies.txt --skip-download https://www.youtube.com`
 3. This generates a `cookies.txt` file in the current directory
 
+> **Automatic periodic export:** see [`cookie-sync/README.md`](cookie-sync/README.md)
+> for the v1 MV3 extension + Native Messaging host (Chrome / Edge / Brave / Firefox)
+> and the macOS Safari `Cookies.binarycookies` local provider that write fresh
+> cookies to the YtVault cookie path atomically. Environment guides:
+> [Windows + Chrome](cookie-sync/docs/WINDOWS-CHROME.md),
+> [macOS + Safari](cookie-sync/docs/MACOS-SAFARI.md),
+> [NAS / YtVault](cookie-sync/docs/NAS-YTVAULT.md).
+
 ### Upload Cookies
 
 **Option A — Upload via Web UI (easiest):**
