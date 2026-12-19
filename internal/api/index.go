@@ -594,11 +594,11 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		}
 
 		mediaRows = append(mediaRows, fmt.Sprintf(
-			`<div class="media-row" data-source="%s" data-status="%s" data-title="%s" data-duration="%d" data-downloaded="%d">`+
+			`<div class="media-row" data-media-id="%s" data-source="%s" data-status="%s" data-title="%s" data-duration="%d" data-downloaded="%d">`+
 				`<div class="thumb-wrap %s"><img src="https://img.youtube.com/vi/%s/mqdefault.jpg" loading="lazy" onerror="this.style.display='none'"><span class="sr-only">%s</span></div>`+
 				`<div class="media-info"%s><span class="m-title" title="%s">%s</span><span class="m-sub">%s</span>%s</div>`+
 				`<div class="row-actions">%s</div></div>`,
-			html.EscapeString(m.SourceID), html.EscapeString(string(m.Status)),
+			mid, html.EscapeString(m.SourceID), html.EscapeString(string(m.Status)),
 			html.EscapeString(m.Title), m.Duration, downloadedUnix,
 			thumbClass, html.EscapeString(m.VideoID), html.EscapeString(string(m.Status)),
 			filePathAttr, html.EscapeString(m.Title), html.EscapeString(m.Title),
@@ -760,8 +760,8 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 			)
 		}
 		taskRows = append(taskRows, fmt.Sprintf(
-			`<tr data-status="%s" data-title="%s" data-created="%d" data-updated="%d"><td>%s</td><td title="%s">%s</td><td>%s</td><td class="src-meta">%s%s</td><td class="src-meta">%s</td><td class="row-actions">%s</td></tr>`,
-			html.EscapeString(string(t.Status)),
+			`<tr data-task-id="%s" data-status="%s" data-title="%s" data-created="%d" data-updated="%d"><td>%s</td><td title="%s">%s</td><td>%s</td><td class="src-meta">%s%s</td><td class="src-meta">%s</td><td class="row-actions">%s</td></tr>`,
+			html.EscapeString(t.ID), html.EscapeString(string(t.Status)),
 			html.EscapeString(entityName),
 			t.CreatedAt.Unix(), updatedUnix,
 			html.EscapeString(typeLabel),
@@ -1367,9 +1367,9 @@ tr[data-status="queued"] td{opacity:0.6}
   <h1 class="page-title">Media Library</h1>
   <div class="card">
     <div class="card-header">
-      <span class="card-title">Media Items (%d)</span>
+      <span class="card-title" id="media-card-title">Media Items (%d)</span>
       <div class="filter-bar">
-        <button class="btn-sm btn-green" title="Download all filtered media (pending, missing, and failed)" onclick="withLoading(this,downloadAll)">Download All</button>
+        <button class="btn-sm btn-green" title="Download pending, missing, and failed media shown on this page" onclick="withLoading(this,downloadAll)">Download All</button>
         <input type="text" id="media-search" class="filter-search" placeholder="Search titles" aria-label="Search media by title" autocomplete="off" oninput="searchMedia(this.value)">
         <span class="filter-group"><span class="src-meta">Source:</span>
         <select id="media-filter" onchange="filterMedia(this.value)">
@@ -1401,7 +1401,7 @@ tr[data-status="queued"] td{opacity:0.6}
   <h1 class="page-title">Tasks</h1>
   <div class="activity-river" id="activity-river" aria-label="System activity"><span class="sr-only" id="activity-label">No active tasks</span></div>
   <div class="card">
-    <div class="card-header"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="card-title" id="task-card-title">Tasks (%d)</span><span id="task-queue-note" class="src-meta" data-next-start="%d" data-queued="%d" data-running="%d" data-paused-until="%d" data-pause-reason="%s"></span></div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="task-status-filter" onchange="filterTaskStatus(this.value)" style="font-size:12px;padding:3px 6px;width:auto"><option value="">All</option><option value="queued">Queued</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option></select> <span class="filter-group"><span class="src-meta">Sort:</span><select id="task-sort" onchange="sortTasks(this.value)" title="Order the task list" aria-label="Sort tasks" style="font-size:12px;padding:3px 6px;width:auto"><option value="created-desc">Created (newest)</option><option value="created-asc">Created (oldest)</option><option value="updated-desc">Updated (newest)</option><option value="updated-asc">Updated (oldest)</option><option value="title-asc">Title (A-Z)</option><option value="title-desc">Title (Z-A)</option></select></span> <button class="btn-sm btn-orange" title="Cancel all running tasks" onclick="withLoading(this,stopRunningTasks)">Stop running</button><button class="btn-sm btn-blue" title="Retry all failed download tasks" onclick="withLoading(this,retryAllFailed)">Retry failed</button><button class="btn-sm btn-gray" title="Remove all succeeded and failed tasks" onclick="withLoading(this,clearCompletedTasks)">Clear completed</button></div></div>
+    <div class="card-header"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="card-title" id="task-card-title">Tasks (%d)</span><span id="task-queue-note" class="src-meta" data-next-start="%d" data-queued="%d" data-running="%d" data-paused-until="%d" data-pause-reason="%s"></span></div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="task-status-filter" onchange="filterTaskStatus(this.value)" style="font-size:12px;padding:3px 6px;width:auto"><option value="">All</option><option value="queued">Queued</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option></select> <span class="filter-group"><span class="src-meta">Sort:</span><select id="task-sort" onchange="sortTasks(this.value)" title="Order the task list" aria-label="Sort tasks" style="font-size:12px;padding:3px 6px;width:auto"><option value="created-desc">Created (newest)</option><option value="created-asc">Created (oldest)</option><option value="updated-desc">Updated (newest)</option><option value="updated-asc">Updated (oldest)</option><option value="title-asc">Title (A-Z)</option><option value="title-desc">Title (Z-A)</option></select></span> <button class="btn-sm btn-orange" title="Cancel running tasks shown on this page" onclick="withLoading(this,stopRunningTasks)">Stop running</button><button class="btn-sm btn-blue" title="Retry failed download tasks shown on this page" onclick="withLoading(this,retryAllFailed)">Retry failed</button><button class="btn-sm btn-gray" title="Remove succeeded and failed tasks shown on this page" onclick="withLoading(this,clearCompletedTasks)">Clear completed</button></div></div>
     <div class="table-wrap"><table>
       <thead><tr><th>Type</th><th>Entity</th><th>Status</th><th>Created</th><th>Updated</th><th></th></tr></thead>
       <tbody id="tasks-tbody">%s</tbody>
@@ -2002,24 +2002,6 @@ async function startTask(id){
     }
   }catch(e){toast('Network error','err');}
 }
-async function downloadAll(sourceId){
-  try{
-    const res=await fetch('/api/v1/sources/'+sourceId+'/download-all',{method:'POST'});
-    const data=await res.json();
-    if(res.ok||res.status===202){
-      const c=data.count||0,s=data.started||0;
-      if(c===0){
-        toast('No pending media to download','info');
-      }else{
-        toast('Started '+s+' of '+c+' download(s)','ok');
-        if(data.startErrors?.length)toast(data.startErrors.length+' failed to start','err');
-        setTimeout(()=>location.reload(),400);
-      }
-    }else{
-      toast('Error: '+(data.error?.message||JSON.stringify(data)),'err');
-    }
-  }catch(e){toast('Network error','err');}
-}
 async function toggleSchedule(sourceId,enabled){
   const iv=document.getElementById('sched-iv-'+sourceId);
   const da=document.getElementById('sched-da-'+sourceId);
@@ -2132,19 +2114,30 @@ function mediaSortCmp(mode){
     return cmpText(ta,tb);
   };
 }
-function applyMediaFilters(){
+function currentMediaMatch(){
   const src=sessionStorage.getItem('mediaFilter')||'';
   const st=sessionStorage.getItem('mediaStatusFilter')||'';
   const q=(sessionStorage.getItem('mediaSearch')||'').trim().toLowerCase();
-  let total=0,shown=0;
-  const match=el=>{
+  return el=>{
     if(el.dataset.source===undefined)return true; // the "no media yet" placeholder
-    total++;
-    const ok=(src===''||el.dataset.source===src)&&(st===''||el.dataset.status===st)&&
-              (q===''||(el.dataset.title||'').toLowerCase().indexOf(q)>=0);
-    if(ok)shown++;
-    return ok;
+    return (src===''||el.dataset.source===src)&&(st===''||el.dataset.status===st)&&
+           (q===''||(el.dataset.title||'').toLowerCase().indexOf(q)>=0);
   };
+}
+function updateMediaCount(){
+  const match=currentMediaMatch();
+  let total=0,shown=0;
+  document.querySelectorAll('#media-tbody .media-row[data-source]').forEach(el=>{
+    total++;
+    if(match(el))shown++;
+  });
+  const title=document.getElementById('media-card-title');
+  if(title)title.textContent='Media Items ('+shown+')';
+  const none=document.getElementById('media-no-match');
+  if(none)none.style.display=(total>0&&shown===0)?'':'none';
+}
+function applyMediaFilters(){
+  const match=currentMediaMatch();
   if(window.pagers&&window.pagers['media-tbody']){
     window.pagers['media-tbody'].setFilter(match);
   }else{
@@ -2152,8 +2145,7 @@ function applyMediaFilters(){
       el.style.display=match(el)?'':'none';
     });
   }
-  const none=document.getElementById('media-no-match');
-  if(none)none.style.display=(total>0&&shown===0)?'':'none';
+  updateMediaCount();
 }
 function applyMediaSort(){
   const pager=window.pagers&&window.pagers['media-tbody'];
@@ -2194,15 +2186,27 @@ function applySourceFilters(){
   const none=document.getElementById('sources-no-match');
   if(none)none.style.display=(total>0&&shown===0)?'':'none';
 }
+function updateTaskTitle(){
+  const title=document.getElementById('task-card-title');
+  if(!title)return;
+  const st=sessionStorage.getItem('taskStatusFilter')||'';
+  let shown=0;
+  document.querySelectorAll('#tasks-tbody tr[data-status]').forEach(tr=>{
+    if(st===''||tr.dataset.status===st)shown++;
+  });
+  if(st===''&&taskQueueTotal>=0)shown=taskQueueTotal;
+  title.textContent='Tasks ('+shown+')';
+}
 function filterTaskStatus(status){
   sessionStorage.setItem('taskStatusFilter',status);
   if(window.pagers&&window.pagers['tasks-tbody']){
-    window.pagers['tasks-tbody'].setFilter(tr=>status===''||tr.dataset.status===status);
+    window.pagers['tasks-tbody'].setFilter(tr=>tr.dataset.status===undefined||status===''||tr.dataset.status===status);
   }else{
     document.querySelectorAll('#tasks-tbody tr[data-status]').forEach(tr=>{
       tr.style.display=(status===''||tr.dataset.status===status)?'':'none';
     });
   }
+  updateTaskTitle();
 }
 function sortTasks(mode){
   sessionStorage.setItem('taskSort',mode||'created-desc');
@@ -2242,10 +2246,9 @@ function fmtCountdown(sec){
   return Math.floor(m/60)+'h'+String(m%%60).padStart(2,'0')+'m';
 }
 function renderTaskQueue(){
-  const title=document.getElementById('task-card-title');
   const note=document.getElementById('task-queue-note');
-  if(!title||!note)return;
-  if(taskQueueTotal>=0)title.textContent='Tasks ('+taskQueueTotal+')';
+  if(!note||!document.getElementById('task-card-title'))return;
+  updateTaskTitle();
   const queued=+(note.dataset.queued||0);
   const running=+(note.dataset.running||0);
   const target=+(note.dataset.nextStart||0);
@@ -2327,17 +2330,25 @@ async function downloadMedia(mediaId){
   else{const d=await res.json();toast('Failed: '+(d.error?.message||''),'err');}
 }
 async function downloadAll(){
-  const filter=sessionStorage.getItem('mediaFilter')||'';
-  // Without a filter this queues every source, and a burst like that is
-  // what gets a YouTube session limited (Issue #28) — so it is confirmed.
-  let qs=filter?'?source='+encodeURIComponent(filter):'?all=1';
-  if(!filter&&!confirm('Queue the downloads of every source? A large batch can get the YouTube session rate-limited.'))return;
-  const res=await fetch('/api/v1/media/download-all-pending'+qs,{method:'POST'});
+  const pager=window.pagers&&window.pagers['media-tbody'];
+  const rows=pager?pager.visibleRows():Array.from(document.querySelectorAll('#media-tbody .media-row')).filter(r=>r.style.display!=='none');
+  const ids=rows
+    .filter(r=>r.dataset.status==='pending'||r.dataset.status==='failed'||r.dataset.status==='missing')
+    .map(r=>r.dataset.mediaId)
+    .filter(Boolean);
+  if(ids.length===0){toast('No pending, missing, or failed media in the current view','info');return;}
+  // A large batch is what gets a YouTube session limited (Issue #28) — so it is confirmed.
+  if(ids.length>20&&!confirm('Queue the downloads of '+ids.length+' visible media item(s)? A large batch can get the YouTube session rate-limited.'))return;
+  const res=await fetch('/api/v1/media/download-all-pending',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({ids})
+  });
   const data=await res.json();
   if(res.ok||res.status===202){
     toast('Started '+(data.started||0)+' of '+(data.total||0)+' download(s)','ok');
     if(data.total>0)setTimeout(()=>location.reload(),1000);
-  }else{toast('Failed','err');}
+  }else{toast('Failed: '+(data.error?.message||''),'err');}
 }
 async function retryTask(taskId){
   const res=await fetch('/api/v1/tasks/'+taskId+'/retry',{method:'POST'});
@@ -2367,7 +2378,14 @@ function dismissMedia(btn,mediaId){
   }
   btn.disabled=true;btn.textContent='Removing…';
   fetch('/api/v1/media/'+mediaId,{method:'DELETE'}).then(res=>{
-    if(res.ok||res.status===204){const row=btn.closest('.media-row')||btn.closest('tr');if(row)row.remove();toast('Removed','ok');}
+    if(res.ok||res.status===204){
+      const row=btn.closest('.media-row')||btn.closest('tr');
+      if(row)row.remove();
+      const pager=window.pagers&&window.pagers['media-tbody'];
+      if(pager)pager.refresh();
+      updateMediaCount();
+      toast('Removed','ok');
+    }
     else{btn.disabled=false;btn.textContent='Remove';btn.className='btn-sm btn-orange';btn.dataset.confirm='0';toast('Failed','err');}
   }).catch(()=>{btn.disabled=false;});
 }
@@ -2391,7 +2409,15 @@ function dismissTask(btn,taskId){
   }
   btn.disabled=true;btn.textContent='Removing…';
   fetch('/api/v1/tasks/'+taskId,{method:'DELETE'}).then(res=>{
-    if(res.ok||res.status===204){const row=btn.closest('.media-row')||btn.closest('tr');if(row)row.remove();toast('Removed','ok');}
+    if(res.ok||res.status===204){
+      const row=btn.closest('.media-row')||btn.closest('tr');
+      if(row)row.remove();
+      const pager=window.pagers&&window.pagers['tasks-tbody'];
+      if(pager)pager.refresh();
+      taskQueueTotal=document.querySelectorAll('#tasks-tbody tr[data-status]').length;
+      updateTaskTitle();
+      toast('Removed','ok');
+    }
     else{btn.disabled=false;btn.textContent='Remove';btn.className='btn-sm btn-orange';btn.dataset.confirm='0';toast('Failed','err');}
   }).catch(()=>{btn.disabled=false;});
 }
@@ -2416,20 +2442,33 @@ async function quickSchedule(sourceId){
   if(res.ok){toast('Scheduled: every 24h with auto-download','ok');setTimeout(()=>location.reload(),300);}
   else{const d=await res.json();toast('Failed: '+(d.error?.message||''),'err');}
 }
+function visibleTaskIds(statuses){
+  const pager=window.pagers&&window.pagers['tasks-tbody'];
+  const rows=pager?pager.visibleRows():Array.from(document.querySelectorAll('#tasks-tbody tr[data-task-id]')).filter(r=>r.style.display!=='none');
+  return rows
+    .filter(r=>r.dataset.taskId&&statuses.indexOf(r.dataset.status)>=0)
+    .map(r=>r.dataset.taskId);
+}
 async function stopRunningTasks(){
-  const res=await fetch('/api/v1/tasks/stop-all',{method:'POST'});
+  const ids=visibleTaskIds(['running','queued']);
+  if(ids.length===0){toast('No visible running tasks to stop','info');return;}
+  const res=await fetch('/api/v1/tasks/stop-all',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids})});
   const data=await res.json();
   toast('Stopped '+(data.stopped||0)+' task(s)','ok');
   setTimeout(()=>location.reload(),1000);
 }
 async function retryAllFailed(){
-  const res=await fetch('/api/v1/tasks/retry-failed',{method:'POST'});
+  const ids=visibleTaskIds(['failed']);
+  if(ids.length===0){toast('No visible failed tasks to retry','info');return;}
+  const res=await fetch('/api/v1/tasks/retry-failed',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids})});
   const data=await res.json();
   toast('Retried '+(data.retried||0)+' task(s)','ok');
   if(data.retried>0)setTimeout(()=>location.reload(),400);
 }
 async function clearCompletedTasks(){
-  const res=await fetch('/api/v1/tasks',{method:'DELETE'});
+  const ids=visibleTaskIds(['succeeded','failed']);
+  if(ids.length===0){toast('No visible completed tasks to clear','info');return;}
+  const res=await fetch('/api/v1/tasks',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids})});
   const data=await res.json();
   toast('Cleared '+(data.removed||0)+' completed task(s)','ok');
   setTimeout(()=>location.reload(),300);
@@ -2523,16 +2562,35 @@ function initPager(tbodyId,pagerId,defaultSize){
   const tbody=document.getElementById(tbodyId);
   const pager=document.getElementById(pagerId);
   if(!tbody||!pager)return;
-  let page=0,size=defaultSize||20;
+  const sizes=[5,10,20,50,100];
+  const sizeKey='pagerSize:'+tbodyId;
+  const pageKey='pagerPage:'+tbodyId;
+  let size=defaultSize||20;
+  let savedPage=0;
+  try{
+    const ss=parseInt(sessionStorage.getItem(sizeKey)||'',10);
+    if(sizes.indexOf(ss)>=0)size=ss;
+    const sp=parseInt(sessionStorage.getItem(pageKey)||'',10);
+    if(sp>0)savedPage=sp;
+  }catch(e){}
+  let page=savedPage;
+  let ready=false;
   const tag=tbody.tagName==='TBODY'?'tr':':scope > *';
-  function getRows(){return Array.from(tbody.querySelectorAll(tag)).filter(r=>r.style.display!=='none'||r.dataset.source!==undefined);}
   function allRows(){return Array.from(tbody.querySelectorAll(tag));}
+  function persist(){
+    if(!ready)return;
+    try{
+      sessionStorage.setItem(sizeKey,String(size));
+      sessionStorage.setItem(pageKey,String(page));
+    }catch(e){}
+  }
   function render(){
     const rows=allRows();
     const visibleRows=rows.filter(r=>!r.dataset.hidden);
     const total=visibleRows.length;
     const pages=Math.max(1,Math.ceil(total/size));
     if(page>=pages)page=pages-1;
+    if(page<0)page=0;
     let vi=0;
     rows.forEach(r=>{
       if(r.dataset.hidden==='1'){r.style.display='none';return;}
@@ -2544,16 +2602,21 @@ function initPager(tbodyId,pagerId,defaultSize){
       '<span>Page '+(page+1)+' of '+pages+'</span>'+
       '<button onclick="pagers[\''+tbodyId+'\'].next()">Next</button>'+
       '<select onchange="pagers[\''+tbodyId+'\'].setSize(+this.value)">'+
-      [5,10,20,50,100].map(n=>'<option value="'+n+'"'+(n===size?' selected':'')+'>'+n+'</option>').join('')+
+      sizes.map(n=>'<option value="'+n+'"'+(n===size?' selected':'')+'>'+n+'</option>').join('')+
       '</select>';
     pager.querySelector('button').disabled=(page===0);
     pager.querySelectorAll('button')[1].disabled=(page>=pages-1);
+    persist();
   }
   const api={
     prev(){if(page>0){page--;render();}},
     next(){page++;render();},
     setSize(n){size=n;page=0;render();},
     refresh(){render();},
+    restorePage(){ready=true;page=savedPage;render();},
+    visibleRows(){
+      return allRows().filter(r=>!r.dataset.hidden).slice(page*size,(page+1)*size);
+    },
     setFilter(fn){allRows().forEach(r=>{r.dataset.hidden=fn(r)?'':'1';});page=0;render();},
     sortBy(cmp){
       const rows=allRows();
@@ -2728,6 +2791,13 @@ window.onload=function(){
   const tso=sessionStorage.getItem('taskSort');
   if(tso){const el=document.getElementById('task-sort');if(el){el.value=tso;}}
   applyTaskSort();
+  // Restore the page only after the saved filters and sorts are applied:
+  // those reset a pager to page 1, and an action that reloads the list
+  // should leave the user on the page they were working on.
+  Object.keys(window.pagers||{}).forEach(id=>{
+    const p=window.pagers[id];
+    if(p&&p.restorePage)p.restorePage();
+  });
   renderTaskQueue();
   setInterval(renderTaskQueue,1000);
   %s
