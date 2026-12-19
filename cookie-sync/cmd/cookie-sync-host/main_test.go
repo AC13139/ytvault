@@ -207,3 +207,109 @@ func TestNativeMessagingStdioRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected response: %+v", resp)
 	}
 }
+
+func TestNativeMessagingIgnoresBrowserArguments(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "cookies.txt")
+	cfg := writeTestConfig(t, dir, out)
+
+	fixture, err := os.ReadFile(validFixture)
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	var req protocol.Request
+	if err := json.Unmarshal(fixture, &req); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	var stdin bytes.Buffer
+	if err := protocol.WriteMessage(&stdin, req); err != nil {
+		t.Fatalf("frame request: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	// Chrome passes the caller origin and, on Windows, the parent window
+	// handle. Firefox passes its extension id or manifest path.
+	code := run([]string{
+		"--config", cfg,
+		"chrome-extension://lakdnbdgmfmifeaeppclpjioocmocila/",
+		"--parent-window=12345",
+	}, &stdin, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	payload, err := protocol.ReadMessage(&stdout)
+	if err != nil {
+		t.Fatalf("read framed response: %v", err)
+	}
+	var resp protocol.Response
+	if err := json.Unmarshal(payload, &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.OK || resp.Status != "written" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+}
+
+func TestParseFlagsIgnoresOnlyBrowserArguments(t *testing.T) {
+	absManifest := filepath.Join(t.TempDir(), "manifest.json")
+	tests := []struct {
+		name       string
+		args       []string
+		wantConfig string
+		wantTmp    string
+		wantErr    bool
+	}{
+		{
+			name:       "chrome origin and parent window",
+			args:       []string{"--config", "/tmp/claude.json", "chrome-extension://lakdnbdgmfmifeaeppclpjioocmocila/", "--parent-window=12345"},
+			wantConfig: "/tmp/claude.json",
+		},
+		{
+			name:       "firefox extension id",
+			args:       []string{"--config", "/tmp/claude.json", "cookiesync@ytvault.local"},
+			wantConfig: "/tmp/claude.json",
+		},
+		{
+			name:       "firefox manifest path",
+			args:       []string{"--config", "/tmp/claude.json", absManifest},
+			wantConfig: "/tmp/claude.json",
+		},
+		{
+			name:       "config value named manifest.json is preserved",
+			args:       []string{"--config", "/tmp/foo/manifest.json"},
+			wantConfig: "/tmp/foo/manifest.json",
+		},
+		{
+			name:       "equals form flag value is preserved",
+			args:       []string{"--config=/tmp/foo/manifest.json", "--output-tmp=/tmp/out/manifest.json", "moz-extension://abc/"},
+			wantConfig: "/tmp/foo/manifest.json",
+			wantTmp:    "/tmp/out/manifest.json",
+		},
+		{
+			name:    "unknown positional argument still rejected",
+			args:    []string{"unexpected-arg"},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			opts, err := parseFlags(tt.args, &stderr)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("parseFlags(%v) succeeded, want error", tt.args)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseFlags(%v): %v", tt.args, err)
+			}
+			if opts.configPath != tt.wantConfig {
+				t.Errorf("configPath = %q, want %q", opts.configPath, tt.wantConfig)
+			}
+			if tt.wantTmp != "" && opts.outputTmp != tt.wantTmp {
+				t.Errorf("outputTmp = %q, want %q", opts.outputTmp, tt.wantTmp)
+			}
+		})
+	}
+}

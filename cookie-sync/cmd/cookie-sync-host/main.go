@@ -177,6 +177,42 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func parseFlags(args []string, stderr io.Writer) (options, error) {
 	var opts options
+	// Browsers append their own arguments when launching a Native Messaging
+	// host: Chrome/Edge pass the caller origin (and --parent-window=<handle>
+	// on Windows); Firefox passes the extension ID or manifest path. Strip
+	// those before flag parsing so they do not look like positional errors.
+	filtered := make([]string, 0, len(args))
+	expectValue := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if expectValue {
+			filtered = append(filtered, arg)
+			expectValue = false
+			continue
+		}
+		if arg == "--" {
+			filtered = append(filtered, args[i:]...)
+			break
+		}
+		if name, value, isFlag := splitFlag(arg); isFlag {
+			if name == "parent-window" {
+				// Chrome's --parent-window=<handle> (or a split value).
+				if value == "" && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			filtered = append(filtered, arg)
+			if value == "" && flagTakesValue(name) {
+				expectValue = true
+			}
+			continue
+		}
+		if isBrowserInjectedPositionalArg(arg) {
+			continue
+		}
+		filtered = append(filtered, arg)
+	}
 	fs := flag.NewFlagSet("cookie-sync-host", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.configPath, "config", "", "path to config.json (default: $COOKIE_SYNC_CONFIG or next to the binary)")
@@ -184,7 +220,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.StringVar(&opts.inputFixture, "input-fixture", "", "read a plain JSON request from this file instead of Native Messaging stdin")
 	fs.StringVar(&opts.safariCookies, "safari-cookies", "", "read macOS Safari Cookies.binarycookies from this path instead of Native Messaging stdin")
 	fs.StringVar(&opts.outputTmp, "output-tmp", "", "write to this path instead of config output_path (testing)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(filtered); err != nil {
 		return options{}, err
 	}
 	if fs.NArg() > 0 {
@@ -192,6 +228,42 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return options{}, fmt.Errorf("unexpected positional arguments")
 	}
 	return opts, nil
+}
+
+func splitFlag(arg string) (name, value string, ok bool) {
+	if !strings.HasPrefix(arg, "-") || arg == "-" {
+		return "", "", false
+	}
+	trimmed := strings.TrimLeft(arg, "-")
+	if trimmed == "" {
+		return "", "", false
+	}
+	name, value, _ = strings.Cut(trimmed, "=")
+	return name, value, true
+}
+
+func flagTakesValue(name string) bool {
+	switch name {
+	case "config", "input-fixture", "safari-cookies", "output-tmp":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBrowserInjectedPositionalArg(arg string) bool {
+	switch {
+	case strings.HasPrefix(arg, "chrome-extension://"),
+		strings.HasPrefix(arg, "moz-extension://"),
+		strings.HasPrefix(arg, "safari-web-extension://"):
+		return true
+	case arg == "cookiesync@ytvault.local":
+		return true
+	case filepath.IsAbs(arg) && filepath.Base(arg) == "manifest.json":
+		return true
+	default:
+		return false
+	}
 }
 
 func resolveConfigPath(flagPath string) (string, error) {
