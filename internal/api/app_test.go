@@ -692,10 +692,17 @@ func TestTheIndexPageHasNoFormatArtifacts(t *testing.T) {
 		t.Fatalf("the page carries a fmt.Sprintf error marker (an unescaped %% in the template?): %s", line)
 	}
 	// Both sides have to be there: the menu and the content it opens.
-	for _, marker := range []string{`id="tab-tasks"`, `<h1 class="page-title">Tasks</h1>`, `id="tab-cookies"`} {
+	for _, marker := range []string{
+		`id="tab-tasks"`, `<h1 class="page-title">Tasks</h1>`, `id="tab-cookies"`,
+		"Automatic periodic export", "cookie-sync/README.md", "//&lt;NAS&gt;/&lt;share&gt;/.../data/cookies.txt",
+	} {
 		if !strings.Contains(page, marker) {
 			t.Fatalf("the page is missing %s", marker)
 		}
+	}
+	// The cookie-sync section must escape the placeholder, not emit a tag.
+	if strings.Contains(page, "<NAS>") {
+		t.Fatal("the cookie-sync example leaks a raw <NAS> tag")
 	}
 	// The auto-refresh script has to be in its own slot at the end.
 	if !strings.Contains(page, "ambientPoll") {
