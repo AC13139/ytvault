@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"ytvault/internal/models"
 )
@@ -699,5 +700,73 @@ func TestTheIndexPageHasNoFormatArtifacts(t *testing.T) {
 	// The auto-refresh script has to be in its own slot at the end.
 	if !strings.Contains(page, "ambientPoll") {
 		t.Fatal("the auto-refresh script is missing from the page")
+	}
+}
+
+// TestTheCookieStatusReportsTheDetectedChange: the status says when the
+// worker last saw the cookies file content change, so a replacement made
+// outside the app is visible without uploading through the API (Issue #98).
+func TestTheCookieStatusReportsTheDetectedChange(t *testing.T) {
+	fakeCookieYTDLP(t, false)
+
+	app := newTestApp(t)
+	body := ".youtube.com\tTRUE\t/\tFALSE\t0\tSID\tsession\n"
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cookies", strings.NewReader(body))
+	req.Header.Set("Content-Type", "text/plain")
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("upload status = %d body=%s", w.Code, w.Body.String())
+	}
+
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/cookies/status", nil)
+	statusW := httptest.NewRecorder()
+	app.Routes().ServeHTTP(statusW, statusReq)
+	var status struct {
+		ChangedAt *time.Time `json:"cookieFileChangedAt"`
+	}
+	if err := json.Unmarshal(statusW.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.ChangedAt == nil || status.ChangedAt.IsZero() {
+		t.Fatalf("the status does not say when the cookies changed: %s", statusW.Body.String())
+	}
+}
+
+// TestTheCookieStatusCacheDropsAnExternallyChangedFile: a new export can
+// keep the old mtime. The 5-minute status cache must not keep showing the
+// verdict about the old file (Issue #98).
+func TestTheCookieStatusCacheDropsAnExternallyChangedFile(t *testing.T) {
+	fakeCookieYTDLP(t, true)
+
+	app := newTestApp(t)
+	defer app.worker.Stop()
+	cookies := ".youtube.com\tTRUE\t/\tFALSE\t0\tSID\tsession\n"
+	if err := os.WriteFile(app.cookiesPath, []byte(cookies), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cookies/validate", nil)
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("validate status = %d body=%s", w.Code, w.Body.String())
+	}
+
+	// The worker sees new content after the check began.
+	time.Sleep(time.Millisecond)
+	app.worker.CookiesChanged()
+
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/cookies/status", nil)
+	statusW := httptest.NewRecorder()
+	app.Routes().ServeHTTP(statusW, statusReq)
+	var status struct {
+		ValidatedAt *time.Time `json:"validatedAt"`
+	}
+	if err := json.Unmarshal(statusW.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.ValidatedAt != nil {
+		t.Fatalf("the status served the cached verdict about the old file: %s", statusW.Body.String())
 	}
 }

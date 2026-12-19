@@ -851,3 +851,299 @@ func TestTheWatchdogQueuesTheTaskToContinueFromItsBytes(t *testing.T) {
 		t.Fatalf("the bytes of the stalled download were not kept: %d", got.PartialBytes)
 	}
 }
+
+// fakeCookieCheckYTDLP puts a yt-dlp at the front of PATH that answers a
+// cookie check as valid (the check runs with --skip-download) and refuses
+// a download with stale cookies. It records every call.
+func fakeCookieCheckYTDLP(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = \"--skip-download\" ]; then\n" +
+		"    printf 'CALL CHECK\\n' >> \"$FAKE_YTDLP_CALLS\"\n" +
+		"    echo 'jNQXAC9IVRw'\n" +
+		"    exit 0\n" +
+		"  fi\n" +
+		"done\n" +
+		"printf 'CALL DOWNLOAD\\n' >> \"$FAKE_YTDLP_CALLS\"\n" +
+		"echo \"WARNING: [youtube] The provided YouTube account cookies are no longer valid.\" >&2\n" +
+		"echo \"ERROR: [youtube] dq: Sign in to confirm you're not a bot.\" >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "yt-dlp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_YTDLP_CALLS", callsFile)
+	return callsFile
+}
+
+// cookieChecks counts how often the fake yt-dlp was called for a cookie
+// check rather than for a download.
+func cookieChecks(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "CHECK")
+}
+
+// TestAnExternalCookieExportReleasesTheWaitingTask: a scheduled export on
+// the host replaces the cookies file while the app runs. The worker has to
+// notice the new content, check it and release the tasks that wait for new
+// cookies without an upload through the API (Issue #98).
+func TestAnExternalCookieExportReleasesTheWaitingTask(t *testing.T) {
+	callsFile := fakeCookieCheckYTDLP(t)
+
+	cookies := filepath.Join(t.TempDir(), "cookies.txt")
+	old := time.Now().Add(-time.Hour)
+	original := "# Netscape HTTP Cookie File\n" +
+		".youtube.com\tTRUE\t/\tTRUE\t1799999999\tSID\told-login\n"
+	if err := os.WriteFile(cookies, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(cookies, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := s.GetConfig()
+	cfg.DownloadIntervalSeconds = 1
+	if err := s.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	// The baseline is recorded when the worker is created.
+	w := New(s, t.TempDir(), WithCookiesPath(cookies))
+	defer w.Stop()
+
+	task := queuedDownload(t, s, "vid1")
+	w.execute(context.Background(), task, 1, nil)
+	got, _ := s.GetTask(task.ID)
+	if got.DeferReason != "cookie_invalid" {
+		t.Fatalf("the defer reason is %q, want %q", got.DeferReason, "cookie_invalid")
+	}
+	deferredAt := deferredAt(got)
+
+	// A scheduled export writes new cookies by atomic rename and keeps
+	// the old timestamp: the content, not the mtime, says they are new.
+	replacement := "# Netscape HTTP Cookie File\n" +
+		".youtube.com\tTRUE\t/\tTRUE\t1799999999\tSID\tnew-login\n"
+	tmp := filepath.Join(filepath.Dir(cookies), "cookies.txt.new")
+	if err := os.WriteFile(tmp, []byte(replacement), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, cookies); err != nil {
+		t.Fatal(err)
+	}
+
+	w.tick()
+
+	if changedAt := w.CookieFileChangedAt(); !changedAt.After(deferredAt) {
+		t.Fatalf("the export was not detected: changedAt=%s deferredAt=%s", changedAt, deferredAt)
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		got, _ = s.GetTask(task.ID)
+		if got.DeferAttempts >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the waiting task was not released: it was postponed %d times", got.DeferAttempts)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// The new cookies are checked without waiting for the regular
+	// interval.
+	checkDeadline := time.Now().Add(20 * time.Second)
+	for {
+		if cookieChecks(t, callsFile) > 0 {
+			return
+		}
+		if time.Now().After(checkDeadline) {
+			t.Fatal("the new cookies were not checked")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestAnExternalCookieExportIsDetectedHoweverItIsWritten: an atomic
+// rename, an in-place rewrite and a copy that keeps the old timestamp all
+// carry new cookies; writing the same content again does not (Issue #98).
+func TestAnExternalCookieExportIsDetectedHoweverItIsWritten(t *testing.T) {
+	writes := []struct {
+		name  string
+		write func(t *testing.T, path, content string, old time.Time)
+	}{
+		{"atomic rename", func(t *testing.T, path, content string, _ time.Time) {
+			tmp := path + ".new"
+			if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"in-place rewrite", func(t *testing.T, path, content string, _ time.Time) {
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"keeps the old timestamp", func(t *testing.T, path, content string, old time.Time) {
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range writes {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cookies.txt")
+			old := time.Now().Add(-time.Hour)
+			write := func(content string) {
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("old")
+			s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := New(s, t.TempDir(), WithCookiesPath(path))
+			defer w.Stop()
+			w.detectCookieFileChange()
+			if !w.CookieFileChangedAt().IsZero() {
+				t.Fatal("the first look is not a change")
+			}
+
+			tc.write(t, path, "new", old)
+			w.detectCookieFileChange()
+			if w.CookieFileChangedAt().IsZero() {
+				t.Fatalf("%s: the new content was not detected", tc.name)
+			}
+
+			// Writing the same content again is not a new session.
+			before := w.CookieFileChangedAt()
+			time.Sleep(time.Millisecond)
+			tc.write(t, path, "new", old)
+			w.detectCookieFileChange()
+			if !w.CookieFileChangedAt().Equal(before) {
+				t.Fatalf("%s: the same content counted as a new export", tc.name)
+			}
+		})
+	}
+}
+
+// TestAnUnchangedCookieFileDoesNotTriggerACheck: writing the same cookies
+// again must not spend a request on YouTube; a real change is checked even
+// when the queue is idle (Issue #98).
+func TestAnUnchangedCookieFileDoesNotTriggerACheck(t *testing.T) {
+	callsFile := fakeCookieCheckYTDLP(t)
+
+	cookies := filepath.Join(t.TempDir(), "cookies.txt")
+	content := "# Netscape HTTP Cookie File\n" +
+		".youtube.com\tTRUE\t/\tTRUE\t1799999999\tSID\told-login\n"
+	if err := os.WriteFile(cookies, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir(), WithCookiesPath(cookies))
+	defer w.Stop()
+
+	// The first tick records the baseline and does not talk to YouTube.
+	w.tick()
+	if calls := ytDLPCalls(t, callsFile); calls != 0 {
+		t.Fatalf("the baseline was checked %d times, want 0", calls)
+	}
+
+	// Writing the same cookies again (with a new timestamp) is not a new
+	// export: no check, no release.
+	if err := os.WriteFile(cookies, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.tick()
+	time.Sleep(200 * time.Millisecond)
+	if calls := ytDLPCalls(t, callsFile); calls != 0 {
+		t.Fatalf("the unchanged cookies were checked %d times, want 0", calls)
+	}
+	if !w.CookieFileChangedAt().IsZero() {
+		t.Fatal("the unchanged cookies were reported as a new export")
+	}
+
+	// A new export is checked even when the queue is idle.
+	if err := os.WriteFile(cookies, []byte(content+"extra\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.tick()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		valid, known, msg := w.CookieStatus()
+		if known && valid {
+			if cookieChecks(t, callsFile) == 0 {
+				t.Fatal("the changed cookies were marked valid without a check")
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the changed cookies were not checked: valid=%v known=%v msg=%q", valid, known, msg)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestATruncatedCookieFileIsNotANewExport: a writer that truncates the
+// file before it writes the new cookies must not look like a new export
+// while it is empty (Issue #98).
+func TestATruncatedCookieFileIsNotANewExport(t *testing.T) {
+	cookies := filepath.Join(t.TempDir(), "cookies.txt")
+	original := "# Netscape HTTP Cookie File\n" +
+		".youtube.com\tTRUE\t/\tTRUE\t1799999999\tSID\told-login\n"
+	if err := os.WriteFile(cookies, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.New(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, t.TempDir(), WithCookiesPath(cookies))
+	defer w.Stop()
+
+	if err := os.WriteFile(cookies, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.detectCookieFileChange()
+	if !w.CookieFileChangedAt().IsZero() {
+		t.Fatal("an empty file was taken for a new export")
+	}
+
+	replacement := "# Netscape HTTP Cookie File\n" +
+		".youtube.com\tTRUE\t/\tTRUE\t1799999999\tSID\tnew-login\n"
+	if err := os.WriteFile(cookies, []byte(replacement), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.detectCookieFileChange()
+	if w.CookieFileChangedAt().IsZero() {
+		t.Fatal("the completed export was not detected")
+	}
+}

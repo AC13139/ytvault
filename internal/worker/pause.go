@@ -400,7 +400,13 @@ func (w *Worker) runnableTasks() []models.Task {
 // would keep the queue waiting for cookies that are fine (Issue #91).
 func (w *Worker) cookieWaitOver(t models.Task) bool {
 	moment := deferredAt(t)
+	// A new export releases the tasks before the check: the check can
+	// fail on an exit where it cannot be made, and waiting for it would
+	// keep the queue waiting for cookies that are fine (Issue #91, #98).
 	if w.cookieFileChangedAfter(moment) {
+		return true
+	}
+	if w.cookieContentChangedAfter(moment) {
 		return true
 	}
 	if w.cookieOverrideAfter(moment) {
@@ -439,6 +445,17 @@ func (w *Worker) cookieFileChangedAfter(moment time.Time) bool {
 		return false
 	}
 	return fi.ModTime().After(moment)
+}
+
+// cookieContentChangedAfter tells whether the worker saw a new export
+// (different content) after the given moment (Issue #98).
+//
+// The mtime is not enough: a copy that keeps the old timestamps writes
+// new cookies without moving it.
+func (w *Worker) cookieContentChangedAfter(moment time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cookieChangedAt.After(moment)
 }
 
 // cookieOverrideAfter tells whether the user released the tasks that wait
@@ -525,6 +542,9 @@ func (w *Worker) watch(stop chan struct{}) {
 
 // tick does the periodic work of the watcher.
 func (w *Worker) tick() {
+	// The cookies file may have been replaced outside the app: a
+	// scheduled export is the way the cookies come back (Issue #98).
+	w.detectCookieFileChange()
 	if _, _, paused := w.QueuePause(); paused {
 		// The session is refused: the tasks wait for the cooldown to be
 		// over (Issue #28, #76).
@@ -543,7 +563,7 @@ func (w *Worker) tick() {
 	// The check runs in its own goroutine: it talks to YouTube, and a
 	// route that is cut off makes it wait for its timeout. The watcher
 	// must go on feeding the queue while it does (Issue #91).
-	if w.cookieCheckDue() {
+	if w.cookieCheckRequested() || w.cookieCheckDue() {
 		go w.checkCookies()
 	}
 }
@@ -606,7 +626,8 @@ func (w *Worker) checkCookies() {
 		w.mu.Unlock()
 		return
 	}
-	if time.Since(w.lastCookieCheck) < cookieCheckInterval && !w.checkPending {
+	wanted := w.cookieCheckWanted
+	if !wanted && time.Since(w.lastCookieCheck) < cookieCheckInterval && !w.checkPending {
 		w.mu.Unlock()
 		return
 	}
@@ -620,6 +641,7 @@ func (w *Worker) checkCookies() {
 	// gone (Issue #91).
 	ctx, cancel := context.WithCancel(context.Background())
 	w.checkRunning = true
+	w.cookieCheckWanted = false
 	w.checkPending = false
 	w.checkCancel = cancel
 	w.lastCookieCheck = time.Now()
@@ -632,10 +654,13 @@ func (w *Worker) checkCookies() {
 		w.checkCancel = nil
 		pending := w.checkPending
 		w.checkPending = false
+		if pending {
+			// The cookies changed while the check was running: the
+			// next check is due now rather than after the interval.
+			w.lastCookieCheck = time.Now().Add(-cookieCheckInterval)
+		}
 		w.mu.Unlock()
 		if pending {
-			// The cookies changed while the check was running: it
-			// runs again.
 			go w.checkCookies()
 		}
 	}()
@@ -781,15 +806,26 @@ func (w *Worker) AssumeCookiesNew() {
 // CookiesChanged tells the worker that the cookies file has been replaced,
 // so that the queue can look at them right away (Issue #75).
 func (w *Worker) CookiesChanged() {
+	// The file the worker compares against is the new one; the next
+	// tick must not find the same change again (Issue #98).
+	w.cookieFileMu.Lock()
+	sig, ok := readCookieFileSignature(w.cookiesPath)
+	now := time.Now()
 	w.mu.Lock()
+	if ok {
+		w.cookieSig = sig
+		w.cookieSigSet = true
+	}
+	w.cookieChangedAt = now
 	// The verdict of the last check is about the old file.
 	w.cookieState = cookieUnknown
 	w.cookieCheckMsg = ""
 	w.cookieCheckErr = ""
 	w.cookieOKAt = time.Time{}
 	// The check runs right away instead of waiting for the next tick.
-	w.checkPending = true
+	w.cookieCheckWanted = true
 	w.mu.Unlock()
+	w.cookieFileMu.Unlock()
 	w.StartWatcher()
 	go w.checkCookies()
 	// The file is new: the tasks that waited for the cookies may run
