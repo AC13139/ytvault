@@ -119,6 +119,9 @@ func TestDownloadAllPendingLeavesGoneVideosAlone(t *testing.T) {
 func TestDownloadAllPendingWithSelectedIDs(t *testing.T) {
 	fakeYTDLP(t)
 	app := newTestApp(t)
+	if err := app.store.UpdateConfig(models.Config{MaxConcurrent: 1, DownloadIntervalSeconds: 1}); err != nil {
+		t.Fatal(err)
+	}
 	src, err := app.store.CreateCollection("Chan")
 	if err != nil {
 		t.Fatal(err)
