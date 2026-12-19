@@ -1308,6 +1308,30 @@ func (s *Store) DeleteCompletedTasks() int {
 	return removed
 }
 
+// DeleteCompletedTasksByIDs removes the selected succeeded and failed tasks
+// in one state write. It returns the removed tasks so the caller can clean
+// up any partial files they own.
+func (s *Store) DeleteCompletedTasksByIDs(ids map[string]bool) ([]models.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var kept, removed []models.Task
+	for _, t := range s.state.Tasks {
+		if ids[t.ID] && (t.Status == models.TaskStatusSucceeded || t.Status == models.TaskStatusFailed) {
+			removed = append(removed, t)
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	s.state.Tasks = kept
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return removed, nil
+}
+
 // HealthSummary returns lightweight counts of media and task statuses.
 func (s *Store) HealthSummary() map[string]map[string]int {
 	s.mu.RLock()

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,5 +111,76 @@ func TestDownloadAllPendingLeavesGoneVideosAlone(t *testing.T) {
 	}
 	if !queued[retryable.ID] {
 		t.Fatal("the rate-limited video was not queued")
+	}
+}
+
+// TestDownloadAllPendingWithSelectedIDs: the UI sends the items it shows
+// after filtering and pagination, so only those are queued.
+func TestDownloadAllPendingWithSelectedIDs(t *testing.T) {
+	fakeYTDLP(t)
+	app := newTestApp(t)
+	src, err := app.store.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := app.store.AddVideoToCollection(src.ID, "vidA", "A", "https://www.youtube.com/watch?v=a", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := app.store.AddVideoToCollection(src.ID, "vidB", "B", "https://www.youtube.com/watch?v=b", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidden, _, err := app.store.AddVideoToCollection(src.ID, "vidC", "C", "https://www.youtube.com/watch?v=c", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := `{"ids":["` + first.ID + `","` + second.ID + `","missing-id"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/media/download-all-pending", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	app.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	waitForTasks(t, app)
+
+	queued := map[string]bool{}
+	for _, task := range app.store.ListTasks() {
+		if task.Type == "download" {
+			queued[task.EntityID] = true
+		}
+	}
+	if !queued[first.ID] || !queued[second.ID] {
+		t.Fatal("a selected media item was not queued")
+	}
+	if queued[hidden.ID] {
+		t.Fatal("a media item outside the selection was queued")
+	}
+}
+
+// TestDownloadAllPendingRejectsBadSelectionBodies: the selected-ID form
+// requires a JSON body with an ids array.
+func TestDownloadAllPendingRejectsBadSelectionBodies(t *testing.T) {
+	app := newTestApp(t)
+	for _, tc := range []struct {
+		name string
+		ct   string
+		body string
+	}{
+		{name: "malformed", ct: "application/json", body: "{"},
+		{name: "missing ids", ct: "application/json", body: "{}"},
+		{name: "wrong content type", ct: "text/plain", body: `{"ids":["x"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/media/download-all-pending", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", tc.ct)
+			rec := httptest.NewRecorder()
+			app.Routes().ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

@@ -540,3 +540,43 @@ func TestUpdateConfigAcceptsTheMaxResumeTimes(t *testing.T) {
 		t.Fatalf("max resume times = %d, want the 5 that was saved", got)
 	}
 }
+
+// TestClearCompletedTasksWithSelectedIDs: the Tasks page clears only the
+// completed tasks currently visible, not every completed task.
+func TestClearCompletedTasksWithSelectedIDs(t *testing.T) {
+	app := newTestApp(t)
+	src, err := app.store.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeFailed := func(vid string) models.Task {
+		item, _, err := app.store.AddVideoToCollection(src.ID, vid, vid, "https://www.youtube.com/watch?v="+vid, "Chan", 60, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := app.store.CreateDownloadTask(item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := app.store.FailTask(task.ID, "network", "failed"); err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	visible := makeFailed("vidA")
+	hidden := makeFailed("vidB")
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/tasks", strings.NewReader(`{"ids":["`+visible.ID+`"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	app.Routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := app.store.GetTask(visible.ID); ok {
+		t.Fatal("the selected completed task was not removed")
+	}
+	if _, ok := app.store.GetTask(hidden.ID); !ok {
+		t.Fatal("a task outside the selection was removed")
+	}
+}
