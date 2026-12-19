@@ -1,0 +1,46 @@
+{
+  "source": "fixture",
+  "profile_tag": "dry-run",
+  "cookies": [
+    {
+      "domain": ".youtube.com",
+      "include_subdomains": true,
+      "path": "/",
+      "secure": true,
+      "expires_utc": 4102444800,
+      "name": "SID",
+      "value": "fixture-sid-value",
+      "http_only": true
+    },
+    {
+      "domain": ".youtube.com",
+      "include_subdomains": true,
+      "path": "/",
+      "secure": true,
+      "expires_utc": 4102444800,
+      "name": "__Secure-1PSID",
+      "value": "fixture-psid-value",
+      "http_only": true
+    },
+    {
+      "domain": ".youtube.com",
+      "include_subdomains": true,
+      "path": "/",
+      "secure": true,
+      "expires_utc": 0,
+      "name": "PREF",
+      "value": "fixture-pref-value",
+      "http_only": false
+    },
+    {
+      "domain": ".google.com",
+      "include_subdomains": true,
+      "path": "/",
+      "secure": true,
+      "expires_utc": 4102444800,
+      "name": "SAPISID",
+      "value": "fixture-sapisid-value",
+      "http_only": false
+    }
+  ]
+}

@@ -53,3 +53,80 @@ jobs:
             -ldflags "-s -w -X main.Version=ci -X main.Commit=${GITHUB_SHA::7}" \
             -o /tmp/ytvault-api ./apps/api
           go build -trimpath -o /tmp/yd ./apps/cli
+
+  cookie-sync:
+    name: cookie-sync (${{ matrix.goos }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, darwin, windows]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.12"
+          cache: false
+
+      - name: Check gofmt, vet and tests
+        if: matrix.goos == 'linux'
+        working-directory: cookie-sync
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build host
+        working-directory: cookie-sync
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          suffix=""
+          if [ "$GOOS" = "windows" ]; then suffix=".exe"; fi
+          go build -trimpath -ldflags "-s -w" -o "/tmp/cookie-sync-host-$GOOS$suffix" ./cmd/cookie-sync-host
+
+      - name: Validate extension manifests
+        if: matrix.goos == 'linux'
+        run: |
+          ./cookie-sync/scripts/build-extension.sh
+          test -f cookie-sync/dist/chromium/manifest.json
+          test -f cookie-sync/dist/firefox/manifest.json
+          python3 - <<'PY'
+          import base64, hashlib, json, pathlib
+
+          root = pathlib.Path("cookie-sync/extension")
+          expected_permissions = {"cookies", "alarms", "nativeMessaging", "storage"}
+          expected_hosts = ["*://*.youtube.com/*", "*://*.google.com/*"]
+
+          for name in ("manifest.chromium.json", "manifest.firefox.json"):
+              manifest = json.loads((root / name).read_text())
+              assert manifest["manifest_version"] == 3, name
+              assert set(manifest["permissions"]) == expected_permissions, name
+              assert manifest["host_permissions"] == expected_hosts, name
+              assert manifest["background"], name
+
+          chromium = json.loads((root / "manifest.chromium.json").read_text())
+          assert chromium.get("key"), "chromium manifest must pin the extension key"
+          digest = hashlib.sha256(base64.b64decode(chromium["key"])).digest()[:16]
+          extension_id = "".join(
+              chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 15)) for b in digest
+          )
+          for script in ("install-linux.sh", "install-macos.sh", "install-windows.ps1"):
+              text = (root.parent / "scripts" / script).read_text()
+              assert extension_id in text, f"{script} extension id mismatch"
+
+          firefox = json.loads((root / "manifest.firefox.json").read_text())
+          assert firefox["browser_specific_settings"]["gecko"]["id"] == "cookiesync@ytvault.local"
+          print("manifest checks passed, extension id:", extension_id)
+          PY

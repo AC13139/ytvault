@@ -1,0 +1,35 @@
+{
+  "source": "fixture",
+  "cookies": [
+    {
+      "domain": ".youtube.com",
+      "include_subdomains": true,
+      "path": "/",
+      "secure": false,
+      "expires_utc": 0,
+      "name": "YSC",
+      "value": "fixture-visitor",
+      "http_only": false
+    },
+    {
+      "domain": ".youtube.com",
+      "include_subdomains": true,
+      "path": "/",
+      "secure": true,
+      "expires_utc": 4102444800,
+      "name": "VISITOR_INFO1_LIVE",
+      "value": "fixture-visitor-long",
+      "http_only": true
+    },
+    {
+      "domain": ".youtube.com",
+      "include_subdomains": true,
+      "path": "/",
+      "secure": true,
+      "expires_utc": 1,
+      "name": "SID",
+      "value": "fixture-expired-sid",
+      "http_only": true
+    }
+  ]
+}
