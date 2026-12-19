@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
     tags: ["v*.*.*"]
+    # The cookie-sync tooling and docs are not part of the YtVault image;
+    # skip image builds for main pushes that only touch them. Path filters
+    # are not evaluated for tag pushes, so releases are unaffected.
+    paths-ignore:
+      - "cookie-sync/**"
+      - "README.md"
+      - ".github/**"
   pull_request:
     branches: [main]
 

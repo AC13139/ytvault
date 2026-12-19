@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "YtVault Cookie Sync",
+  "version": "1.0.0",
+  "description": "Sends YouTube/Google login cookies to the local YtVault cookie-sync host.",
+  "permissions": [
+    "cookies",
+    "alarms",
+    "nativeMessaging",
+    "storage"
+  ],
+  "host_permissions": [
+    "*://*.youtube.com/*",
+    "*://*.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvY+UiMDo8qBluA0Y2RQqZO+xoJNDD3yESyTbCG1gRGl9jrH/r55kswH2fiL24jqcHVB2PZoqhvQGdBPytcz/BMtLgZI1KzJ9dSt3OnBoHsWheUz3TZyQHKWdVx/vBsaZPSW3W3C9Y/aetPnjbHQKCpD4hxCaxoB1EE1r+DQI9Lm4AeWcEqayOgQD1fmXP9NWP2vrl7NQgZ4pGVKN5C3K+TQiLdm5XgGYwfQ1hQ5rmRCSIKQ2Y6cW7H0VZ6cb/yUgAAmnpanNSBYGU/85U8ChQrB7a/7ztnk1UImnE+c3ysvdH/4SRoTJcK2d0xh5ZUVi/j/B8aX8cTTVg7MM8LvadwIDAQAB"
+}

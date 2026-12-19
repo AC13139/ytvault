@@ -1,0 +1,18 @@
+{
+  "output_path": "/mnt/share/cookies/youtube.txt",
+  "allowed_domains": [
+    ".youtube.com",
+    ".google.com"
+  ],
+  "required_auth_cookies": [
+    "SID",
+    "HSID",
+    "SSID",
+    "LOGIN_INFO",
+    "__Secure-1PSID",
+    "__Secure-3PSID"
+  ],
+  "webhook_url": "",
+  "webhook_on_failure_only": true,
+  "smb_compat_mode": false
+}
