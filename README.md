@@ -218,7 +218,7 @@ The home page. Manage your YouTube sources.
 
 Browse all indexed videos with thumbnails.
 
-- **Download All** — start downloads for all pending/failed/missing media (respects source filter)
+- **Download All** — start downloads for the pending/failed/missing media shown on the current page (respects the source, status and search filters)
 - **Filter by source** and **filter by status** (Pending / Downloading / Done / Failed / Missing)
 - **Search titles** — type to narrow the list down to videos whose title contains the text
 - **Sort** — by download time (newest / oldest), title (A–Z / Z–A), or duration (longest / shortest)
@@ -235,7 +235,7 @@ Monitor all index and download operations.
 - **Stop** — cancel a running task (kills the yt-dlp process)
 - **Retry** — re-queue a failed task, downloading it from the start
 - **Resume** — continue a download that was cut off, from the bytes it already fetched (only offered when there are partial files)
-- **Stop running** / **Retry failed** / **Clear completed** — bulk actions
+- **Stop running** / **Retry failed** / **Clear completed** — bulk actions on the tasks shown on the current page (respects the status filter)
 - Filter by status (Queued / Running / Succeeded / Failed)
 - Sort by created, updated or entry title
 - The title counts down to the next queued task while the queue waits for the download interval
@@ -475,7 +475,7 @@ docker compose exec ytvault nfoclean --root /downloads --state /data/state.json 
 | `POST` | `/api/v1/media/{id}/retry` | Retry a failed download |
 | `POST` | `/api/v1/media/{id}/pin` | Toggle pin status |
 | `DELETE` | `/api/v1/media/{id}` | Remove media (deletes file) |
-| `POST` | `/api/v1/media/download-all-pending` | Download all pending/failed |
+| `POST` | `/api/v1/media/download-all-pending` | Download all pending/failed (`source`, `all=1`, or JSON `{"ids":[...]}`) |
 | `GET` | `/api/v1/media/reorganize/preview?sourceId=` | Preview the one-time series migration (`sourceId` optional = all sources) |
 | `POST` | `/api/v1/media/reorganize` | Start the one-time series migration task: `{"sourceId":"","dryRun":false}` |
 
@@ -492,9 +492,9 @@ docker compose exec ytvault nfoclean --root /downloads --state /data/state.json 
 | `POST` | `/api/v1/tasks/{id}/run` | Stub-complete a task (legacy/testing) |
 | `POST` | `/api/v1/tasks/{id}/execute` | Execute with mode: `stub` or `fail_stub` |
 | `DELETE` | `/api/v1/tasks/{id}` | Remove a completed task |
-| `DELETE` | `/api/v1/tasks` | Clear all completed tasks |
-| `POST` | `/api/v1/tasks/stop-all` | Cancel all running tasks |
-| `POST` | `/api/v1/tasks/retry-failed` | Retry all failed tasks (a task with partial files continues from them) |
+| `DELETE` | `/api/v1/tasks` | Clear all completed tasks (optional JSON `{"ids":[...]}`) |
+| `POST` | `/api/v1/tasks/stop-all` | Cancel all running tasks (optional JSON `{"ids":[...]}`) |
+| `POST` | `/api/v1/tasks/retry-failed` | Retry all failed tasks (a task with partial files continues from them; optional JSON `{"ids":[...]}`) |
 
 ### Schedules
 

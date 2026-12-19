@@ -903,10 +903,72 @@ func (a *App) handleDownloadMedia(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"task": started})
 }
 
+const (
+	maxIDRequestBody = 1 << 20
+	maxSelectedIDs   = 1000
+)
+
+// readRequestIDs reads an optional JSON body of the form {"ids":[...]}.
+// The bool reports whether the body supplied a selection; an empty body
+// keeps the endpoint's historical "all" behaviour. It writes the error
+// response itself and returns ok=false when the body is unusable.
+func readRequestIDs(w http.ResponseWriter, r *http.Request) (map[string]bool, bool, bool) {
+	if r == nil || r.Body == nil {
+		return nil, false, true
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxIDRequestBody+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return nil, false, false
+	}
+	if len(body) > maxIDRequestBody {
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request", "request body too large")
+		return nil, false, false
+	}
+	if strings.TrimSpace(string(body)) == "" {
+		return nil, false, true
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "application/json") {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Content-Type must be application/json")
+		return nil, false, false
+	}
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return nil, false, false
+	}
+	if req.IDs == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "ids field is required")
+		return nil, false, false
+	}
+	if len(req.IDs) > maxSelectedIDs {
+		writeError(w, http.StatusBadRequest, "invalid_request", "too many ids")
+		return nil, false, false
+	}
+	ids := make(map[string]bool, len(req.IDs))
+	for _, id := range req.IDs {
+		if id != "" {
+			ids[id] = true
+		}
+	}
+	return ids, true, true
+}
+
 func (a *App) handleDownloadAllPending(w http.ResponseWriter, r *http.Request) {
+	selectedIDs, selected, ok := readRequestIDs(w, r)
+	if !ok {
+		return
+	}
 	sourceFilter := r.URL.Query().Get("source")
 	allSources := r.URL.Query().Get("all") == "1"
-	if sourceFilter == "" && !allSources {
+	if selected && (sourceFilter != "" || allSources) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "use either ids or source/all")
+		return
+	}
+	if !selected && sourceFilter == "" && !allSources {
 		// Queueing every source at once is what got a production session
 		// limited: one click put 212 videos into the queue, and YouTube
 		// answered every one of them with a rate limit (Issue #28).
@@ -914,9 +976,48 @@ func (a *App) handleDownloadAllPending(w http.ResponseWriter, r *http.Request) {
 			"choose a source, or pass all=1 to queue every source")
 		return
 	}
-	sources := a.store.ListSources()
 	started := 0
 	total := 0
+
+	if selected {
+		// The UI sends the IDs of the rows currently visible (after its
+		// source, status and title filters and pagination), so Download All
+		// acts on what the user sees rather than on every source.
+		var wanted []string
+		for id := range selectedIDs {
+			m, exists := a.store.GetMediaItem(id)
+			if !exists {
+				continue
+			}
+			if m.Status == models.MediaItemStatusFailed || m.Status == models.MediaItemStatusMissing {
+				if m.ErrorCode == "unavailable" {
+					continue
+				}
+				if err := a.store.RetryMediaItem(id); err != nil {
+					writeError(w, http.StatusInternalServerError, "retry_failed", err.Error())
+					return
+				}
+			} else if m.Status != models.MediaItemStatusPending {
+				continue
+			}
+			wanted = append(wanted, id)
+		}
+		tasks, err := a.store.CreateDownloadTasksForItems(wanted)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "create_tasks_failed", err.Error())
+			return
+		}
+		total = len(tasks)
+		for _, t := range tasks {
+			if _, err := a.worker.StartTask(t.ID); err == nil {
+				started++
+			}
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"total": total, "started": started})
+		return
+	}
+
+	sources := a.store.ListSources()
 
 	// First: retry the failed/missing media items (reset to pending).
 	//
@@ -1305,10 +1406,17 @@ func (a *App) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *App) handleStopAllRunning(w http.ResponseWriter, _ *http.Request) {
+func (a *App) handleStopAllRunning(w http.ResponseWriter, r *http.Request) {
+	selected, limited, ok := readRequestIDs(w, r)
+	if !ok {
+		return
+	}
 	tasks := a.store.ListTasks()
 	stopped := 0
 	for _, t := range tasks {
+		if limited && !selected[t.ID] {
+			continue
+		}
 		// A task that waits for its turn keeps the queued status, so it
 		// has to be stopped by the worker, not by its status.
 		if t.Status != models.TaskStatusRunning && !a.worker.IsDispatched(t.ID) {
@@ -1327,11 +1435,18 @@ func (a *App) handleStopAllRunning(w http.ResponseWriter, _ *http.Request) {
 // queued to continue from them, not to fetch the whole video again. The
 // queue hands the next slot to such a task, so it does not wait behind
 // everything that was queued after it (Issue #64, #68).
-func (a *App) handleRetryAllFailed(w http.ResponseWriter, _ *http.Request) {
+func (a *App) handleRetryAllFailed(w http.ResponseWriter, r *http.Request) {
+	selected, limited, ok := readRequestIDs(w, r)
+	if !ok {
+		return
+	}
 	tasks := a.store.ListTasks()
 	retried := 0
 	resumed := 0
 	for _, t := range tasks {
+		if limited && !selected[t.ID] {
+			continue
+		}
 		if t.Status != models.TaskStatusFailed {
 			continue
 		}
@@ -1427,7 +1542,23 @@ func (a *App) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"task": started})
 }
 
-func (a *App) handleDeleteCompletedTasks(w http.ResponseWriter, _ *http.Request) {
+func (a *App) handleDeleteCompletedTasks(w http.ResponseWriter, r *http.Request) {
+	selected, limited, ok := readRequestIDs(w, r)
+	if !ok {
+		return
+	}
+	if limited {
+		cleared, err := a.store.DeleteCompletedTasksByIDs(selected)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+			return
+		}
+		// The bytes an interrupted download left behind go with the tasks
+		// that are cleared (Issue #64).
+		a.worker.DiscardTasksData(cleared)
+		writeJSON(w, http.StatusOK, map[string]any{"removed": len(cleared)})
+		return
+	}
 	var cleared []models.Task
 	for _, task := range a.store.ListTasks() {
 		if task.Status == models.TaskStatusSucceeded || task.Status == models.TaskStatusFailed {
