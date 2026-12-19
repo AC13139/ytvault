@@ -1463,6 +1463,22 @@ tr[data-status="queued"] td{opacity:0.6}
   <div class="card">
     <div class="card-header"><span class="card-title">How to Get Cookies</span></div>
     <div style="font-size:13px;line-height:1.7">
+      <details open style="margin-bottom:12px;padding:8px 12px;background:var(--badge-muted-bg);border:1px solid var(--border);border-radius:8px">
+        <summary style="cursor:pointer;color:#93c5fd;font-weight:600">Automatic periodic export — cookie-sync (recommended)</summary>
+        <ol style="padding-left:20px;margin-top:6px;color:#cbd5e1">
+          <li>Build the host and extension bundle from the repo: <code style="background:var(--badge-muted-bg);padding:2px 6px;border-radius:4px">cd cookie-sync &amp;&amp; go build -trimpath -ldflags "-s -w" -o bin/cookie-sync-host ./cmd/cookie-sync-host &amp;&amp; ./scripts/build-extension.sh</code> (run the script in WSL/Git Bash; Windows host: add <code>.exe</code> to the output name)</li>
+          <li>Copy <code>config.example.json</code> to <code>config.json</code> next to the host (restrict it to your user, <code>0600</code>). Set <code>output_path</code> to YtVault's data <code>cookies.txt</code> (e.g. <code>//&lt;NAS&gt;/&lt;share&gt;/.../data/cookies.txt</code>; set <code>smb_compat_mode</code> to <code>true</code> on SMB). It holds login credentials: restrict the share ACL and make sure the YtVault container user can read the file</li>
+          <li>Register the native host and load the extension:
+            <ul style="padding-left:18px;margin:4px 0">
+              <li>Windows (PowerShell): <code>powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -Browser chrome -Binary .\cookie-sync-host.exe</code> (also <code>edge</code>, <code>brave</code>, <code>firefox</code>), then load <code>dist\chromium</code> unpacked at <code>chrome://extensions</code> (Developer mode → Load unpacked)</li>
+              <li>macOS / Linux: <code>./scripts/install-macos.sh --browser chrome --binary ./bin/cookie-sync-host</code> or <code>./scripts/install-linux.sh --browser chrome --binary ./bin/cookie-sync-host</code>, then load <code>dist/chromium</code> (Firefox: <code>dist/firefox</code> via <code>about:debugging</code>)</li>
+            </ul>
+          </li>
+          <li>Keep the browser logged in to YouTube. Cookies sync automatically every 30 minutes and when cookies change; YtVault detects the new file and resumes waiting tasks — no manual upload needed</li>
+          <li>Verify in the extension service-worker console with <code>cookieSyncNow()</code> and <code>await chrome.storage.local.get("lastResult")</code>, then click <strong>Test Now</strong> above</li>
+        </ol>
+        <p class="src-meta" style="margin-top:8px;white-space:normal">macOS Safari can run <code>cookie-sync-host --config config.json --safari-cookies ...</code> manually or from a LaunchAgent. Full guides: <a href="https://github.com/AC13139/ytvault/blob/main/cookie-sync/README.md" target="_blank" rel="noopener noreferrer" style="color:#60a5fa">cookie-sync README</a> · <a href="https://github.com/AC13139/ytvault/blob/main/cookie-sync/docs/WINDOWS-CHROME.md" target="_blank" rel="noopener noreferrer" style="color:#60a5fa">Windows + Chrome</a> · <a href="https://github.com/AC13139/ytvault/blob/main/cookie-sync/docs/MACOS-SAFARI.md" target="_blank" rel="noopener noreferrer" style="color:#60a5fa">macOS + Safari</a> · <a href="https://github.com/AC13139/ytvault/blob/main/cookie-sync/docs/NAS-YTVAULT.md" target="_blank" rel="noopener noreferrer" style="color:#60a5fa">NAS / YtVault</a></p>
+      </details>
       <details style="margin-bottom:10px">
         <summary style="cursor:pointer;color:#93c5fd;font-weight:600">Chrome / Edge / Brave / Arc (Chromium browsers)</summary>
         <ol style="padding-left:20px;margin-top:6px;color:#cbd5e1">
