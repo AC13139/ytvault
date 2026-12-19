@@ -61,6 +61,23 @@ type Worker struct {
 	// cookiesPath is the file the account cookies are in. Without it the
 	// queue cannot check them (Issue #75).
 	cookiesPath string
+	// cookieFileMu serializes reading the cookies file with storing its
+	// signature, so that the watcher and an upload cannot overwrite each
+	// other with an older reading (Issue #98).
+	cookieFileMu sync.Mutex
+	// cookieSig is the last content of the cookies file the worker saw,
+	// and cookieSigSet whether it has a baseline to compare against
+	// (Issue #98).
+	cookieSig    cookieFileSignature
+	cookieSigSet bool
+	// cookieChangedAt is when the worker saw the content of the cookies
+	// file change. A task that was postponed before that moment may run
+	// (Issue #98).
+	cookieChangedAt time.Time
+	// cookieCheckWanted asks the watcher to check the cookies on its next
+	// tick even though the regular interval has not passed: the file
+	// changed (Issue #98).
+	cookieCheckWanted bool
 	// lastCookieCheck is when the cookies were checked the last time.
 	lastCookieCheck time.Time
 	// cookieState is what the last check of the account cookies found
@@ -134,6 +151,9 @@ func New(s *store.Store, downloadDir string, opts ...Option) *Worker {
 	for _, opt := range opts {
 		opt(w)
 	}
+	// The baseline is taken now: a file replaced in the first tick
+	// interval after startup must still read as a change (Issue #98).
+	w.detectCookieFileChange()
 	return w
 }
 

@@ -1466,9 +1466,17 @@ func (a *App) handleCookiesStatus(w http.ResponseWriter, _ *http.Request) {
 		resp["hasLoginCookies"] = ytdlp.HasLoginCookies(a.cookiesPath)
 	}
 
-	// Return cached validation if fresh (5 min and same mtime)
+	// When the worker last saw the cookies file content change: a file
+	// replaced outside the app is picked up without an upload through the
+	// API (Issue #98).
+	changedAt := a.worker.CookieFileChangedAt()
+
+	// Return cached validation if fresh (5 min, same mtime and no change
+	// the worker has seen since: a replacement can keep the old
+	// timestamp, Issue #98)
 	a.cookiesMu.Lock()
-	cached := a.cookiesValid != nil && time.Since(a.cookiesValidAt) < 5*time.Minute && a.cookiesValidMtime == modTime
+	cached := a.cookiesValid != nil && time.Since(a.cookiesValidAt) < 5*time.Minute &&
+		a.cookiesValidMtime == modTime && !changedAt.After(a.cookiesValidAt)
 	if cached {
 		if a.cookiesFailed {
 			// The check could not be made: the cookies are neither
@@ -1496,6 +1504,9 @@ func (a *App) handleCookiesStatus(w http.ResponseWriter, _ *http.Request) {
 	// (Issue #91).
 	if reason := a.worker.CookieCheckError(); reason != "" {
 		resp["checkError"] = reason
+	}
+	if !changedAt.IsZero() {
+		resp["cookieFileChangedAt"] = changedAt.UTC()
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -1623,6 +1634,7 @@ func (a *App) handleCookiesValidate(w http.ResponseWriter, r *http.Request) {
 	// the button in the view and the queue never contradict each other:
 	// yt-dlp says that the cookies are no longer valid in a warning and
 	// goes on as a guest, so the exit code alone does not tell (Issue #83).
+	started := time.Now()
 	verdict := ytdlp.CheckCookieFile(r.Context(), a.cookiesPath)
 	if r.Context().Err() != nil {
 		// The request was cancelled (the page was reloaded): the check
@@ -1654,7 +1666,7 @@ func (a *App) handleCookiesValidate(w http.ResponseWriter, r *http.Request) {
 	a.cookiesValid = &valid
 	a.cookiesValidMsg = msg
 	a.cookiesFailed = verdict.Failed
-	a.cookiesValidAt = time.Now()
+	a.cookiesValidAt = started
 	a.cookiesValidMtime = modTime
 	a.cookiesMu.Unlock()
 
