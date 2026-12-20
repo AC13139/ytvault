@@ -495,6 +495,34 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	}
 	mediaFilterOptions := strings.Join(filterOpts, "")
 
+	// The latest failed download task per media item is the fallback for
+	// older failed items whose ErrorMsg predates the field, and the newer
+	// source when the stored media state has not caught up with the task.
+	type failedTaskReason struct {
+		at  time.Time
+		msg string
+	}
+	latestFailedTask := map[string]failedTaskReason{}
+	for _, t := range tasks {
+		if t.Type != "download" || t.EntityType != "media" || t.Status != models.TaskStatusFailed {
+			continue
+		}
+		at := t.UpdatedAt
+		if at.IsZero() {
+			at = t.CreatedAt
+		}
+		msg := strings.TrimSpace(t.ErrorMessage)
+		if msg == "" {
+			msg = strings.TrimSpace(t.ErrorCode)
+		}
+		if msg == "" {
+			continue
+		}
+		if prev, ok := latestFailedTask[t.EntityID]; !ok || at.After(prev.at) {
+			latestFailedTask[t.EntityID] = failedTaskReason{at: at, msg: msg}
+		}
+	}
+
 	// ── Media rows ────────────────────────────────────────────────────────────
 	var mediaRows []string
 	for _, m := range allMedia {
@@ -573,6 +601,10 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		if m.Status == models.MediaItemStatusDone {
 			downloadedUnix = unixOrZero(m.UpdatedAt)
 		}
+		uploadedUnix := int64(0)
+		if m.UploadDate != nil {
+			uploadedUnix = unixOrZero(*m.UploadDate)
+		}
 		if m.Status == models.MediaItemStatusDone && !m.UpdatedAt.IsZero() {
 			metaParts = append(metaParts, "downloaded "+m.UpdatedAt.Format("2006-01-02"))
 		}
@@ -587,22 +619,38 @@ func (a *App) handleIndex(w http.ResponseWriter, _ *http.Request) {
 
 		// Map status to thumb class for proximal awareness
 		thumbClass := "thumb-" + string(m.Status)
-		// Hover status text (hidden by default, shown on hover)
-		hoverStatus := ""
-		if m.Status != models.MediaItemStatusDone {
-			hoverStatus = fmt.Sprintf(`<span class="media-hover-status">%s</span>`, html.EscapeString(string(m.Status)))
+		// Hover status text (hidden by default, shown on hover). A failed
+		// item shows its latest failure reason beside the status instead.
+		statusLine := ""
+		if m.Status == models.MediaItemStatusFailed {
+			reason := strings.TrimSpace(m.ErrorMsg)
+			if task, ok := latestFailedTask[m.ID]; ok && (reason == "" || task.at.After(m.UpdatedAt)) {
+				reason = task.msg
+			}
+			displayReason := strings.Join(strings.Fields(reason), " ")
+			if r := []rune(displayReason); len(r) > 500 {
+				displayReason = string(r[:499]) + "…"
+			}
+			label := "failed"
+			if displayReason != "" {
+				label += " · " + displayReason
+			}
+			statusLine = fmt.Sprintf(`<span class="media-failed-reason" title="%s">%s</span>`,
+				html.EscapeString(label), html.EscapeString(label))
+		} else if m.Status != models.MediaItemStatusDone {
+			statusLine = fmt.Sprintf(`<span class="media-hover-status">%s</span>`, html.EscapeString(string(m.Status)))
 		}
 
 		mediaRows = append(mediaRows, fmt.Sprintf(
-			`<div class="media-row" data-media-id="%s" data-source="%s" data-status="%s" data-title="%s" data-duration="%d" data-downloaded="%d">`+
+			`<div class="media-row" data-media-id="%s" data-source="%s" data-status="%s" data-title="%s" data-duration="%d" data-downloaded="%d" data-uploaded="%d">`+
 				`<div class="thumb-wrap %s"><img src="https://img.youtube.com/vi/%s/mqdefault.jpg" loading="lazy" onerror="this.style.display='none'"><span class="sr-only">%s</span></div>`+
 				`<div class="media-info"%s><span class="m-title" title="%s">%s</span><span class="m-sub">%s</span>%s</div>`+
 				`<div class="row-actions">%s</div></div>`,
 			mid, html.EscapeString(m.SourceID), html.EscapeString(string(m.Status)),
-			html.EscapeString(m.Title), m.Duration, downloadedUnix,
+			html.EscapeString(m.Title), m.Duration, downloadedUnix, uploadedUnix,
 			thumbClass, html.EscapeString(m.VideoID), html.EscapeString(string(m.Status)),
 			filePathAttr, html.EscapeString(m.Title), html.EscapeString(m.Title),
-			metaLine, hoverStatus,
+			metaLine, statusLine,
 			action,
 		))
 	}
@@ -1094,6 +1142,7 @@ tr:hover .row-actions{opacity:1}
 .thumb-wrap.thumb-missing img{filter:saturate(0.15) brightness(0.5)}
 .media-hover-status{opacity:0;font-size:11px;color:var(--text-muted);transition:opacity 0.2s}
 .media-row:hover .media-hover-status{opacity:1}
+.media-failed-reason{font-size:11px;color:var(--danger-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:0}
 /* Activity river */
 .activity-river{height:3px;border-radius:2px;margin-bottom:16px;background:var(--border-subtle);overflow:hidden;transition:opacity 0.6s}
 .activity-river.flowing{background:linear-gradient(90deg,transparent,var(--primary),transparent);background-size:200%% 100%%;animation:activity-flow 2.5s linear infinite;opacity:0.6}
@@ -1384,6 +1433,8 @@ tr[data-status="queued"] td{opacity:0.6}
         <select id="media-sort" onchange="sortMedia(this.value)" title="Order the media list" aria-label="Sort media">
           <option value="downloaded-desc">Downloaded (newest)</option>
           <option value="downloaded-asc">Downloaded (oldest)</option>
+          <option value="uploaded-desc">Uploaded (newest)</option>
+          <option value="uploaded-asc">Uploaded (oldest)</option>
           <option value="title-asc">Title (A-Z)</option>
           <option value="title-desc">Title (Z-A)</option>
           <option value="duration-desc">Duration (longest)</option>
@@ -2104,6 +2155,11 @@ function mediaSortCmp(mode){
     const ta=a.dataset.title||'',tb=b.dataset.title||'';
     if(mode==='title-asc')return cmpText(ta,tb);
     if(mode==='title-desc')return cmpText(tb,ta);
+    if(mode==='uploaded-asc'||mode==='uploaded-desc'){
+      const c=cmpNumber(+(a.dataset.uploaded||0),+(b.dataset.uploaded||0),mode==='uploaded-asc');
+      if(c!==0)return c;
+      return cmpText(ta,tb);
+    }
     if(mode==='duration-asc'||mode==='duration-desc'){
       const c=cmpNumber(+(a.dataset.duration||0),+(b.dataset.duration||0),mode==='duration-asc');
       if(c!==0)return c;
