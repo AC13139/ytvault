@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -128,11 +129,18 @@ func TestIndexExposesSourceAndMediaFilterSortControls(t *testing.T) {
 	if len(srcs) != 1 {
 		t.Fatalf("sources = %d, want 1", len(srcs))
 	}
+	uploadDate := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	if _, err := app.store.CreateMediaItems([]models.MediaItem{{
+		SourceID:   srcs[0].ID,
+		VideoID:    "abc123",
+		Title:      "A & B <Test>",
+		Duration:   90,
+		UploadDate: &uploadDate,
+		Status:     models.MediaItemStatusDone,
+	}, {
 		SourceID: srcs[0].ID,
-		VideoID:  "abc123",
-		Title:    "A & B <Test>",
-		Duration: 90,
+		VideoID:  "def456",
+		Title:    "No upload date",
 		Status:   models.MediaItemStatusDone,
 	}}); err != nil {
 		t.Fatal(err)
@@ -156,6 +164,10 @@ func TestIndexExposesSourceAndMediaFilterSortControls(t *testing.T) {
 		`data-title="A &amp; B &lt;Test&gt;"`,
 		`data-duration="90"`,
 		`data-downloaded="`,
+		`data-uploaded="` + strconv.FormatInt(uploadDate.Unix(), 10) + `"`,
+		`data-uploaded="0"`,
+		`value="uploaded-desc"`,
+		`value="uploaded-asc"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("index missing %q", want)
@@ -775,5 +787,57 @@ func TestTheCookieStatusCacheDropsAnExternallyChangedFile(t *testing.T) {
 	}
 	if status.ValidatedAt != nil {
 		t.Fatalf("the status served the cached verdict about the old file: %s", statusW.Body.String())
+	}
+}
+
+// TestIndexShowsMediaFailureReason: a failed media row shows its latest
+// failure reason beside the failed status, escaped.
+func TestIndexShowsMediaFailureReason(t *testing.T) {
+	app := newTestApp(t)
+	src, err := app.store.CreateCollection("Chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, _, err := app.store.AddVideoToCollection(src.ID, "vidFail", "Broken", "https://www.youtube.com/watch?v=vidFail", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reason := "download failed: <script>alert(1)</script> & more"
+	if err := app.store.UpdateMediaItemFailure(item.ID, models.MediaItemStatusFailed, "", "network", reason); err != nil {
+		t.Fatal(err)
+	}
+
+	fallback, _, err := app.store.AddVideoToCollection(src.ID, "vidFallback", "Fallback", "https://www.youtube.com/watch?v=vidFallback", "Chan", 60, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := app.store.CreateDownloadTask(fallback.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.FailTask(task.ID, "network", "  task failure\n  reason  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.UpdateMediaItemFailure(fallback.ID, models.MediaItemStatusFailed, "", "network", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	app.Routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("index status = %d", w.Code)
+	}
+	page := w.Body.String()
+	if !strings.Contains(page, `class="media-failed-reason"`) {
+		t.Fatal("the failed media row has no failure reason line")
+	}
+	if !strings.Contains(page, `failed · download failed: &lt;script&gt;alert(1)&lt;/script&gt; &amp; more`) {
+		t.Fatal("the failed media row does not show the escaped reason")
+	}
+	if !strings.Contains(page, `failed · task failure reason`) {
+		t.Fatal("the failed media row does not show the latest failed task reason")
+	}
+	if strings.Contains(page, reason) {
+		t.Fatal("the failure reason was rendered unescaped")
 	}
 }

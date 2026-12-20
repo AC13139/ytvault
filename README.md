@@ -219,9 +219,9 @@ The home page. Manage your YouTube sources.
 Browse all indexed videos with thumbnails.
 
 - **Download All** — start downloads for the pending/failed/missing media shown on the current page (respects the source, status and search filters)
-- **Filter by source** and **filter by status** (Pending / Downloading / Done / Failed / Missing)
+- **Filter by source** and **filter by status** (Pending / Downloading / Done / Failed / Missing) — failed items show their latest failure reason
 - **Search titles** — type to narrow the list down to videos whose title contains the text
-- **Sort** — by download time (newest / oldest), title (A–Z / Z–A), or duration (longest / shortest)
+- **Sort** — by download or upload time (newest / oldest), title (A–Z / Z–A), or duration (longest / shortest)
 - **Pin** (star icon) — protect a video from auto-cleanup
 - **Download** / **Retry** / **Re-download** — per-video actions based on status
 - Click the media info area to **copy the file path** to clipboard
