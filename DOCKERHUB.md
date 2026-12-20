@@ -120,7 +120,7 @@ Browser extensions for exporting cookies:
 Manage your YouTube sources. Click **+ Create** to add a channel, playlist, or video by URL. Each source shows a progress bar (downloaded / indexed) and actions for reindexing, scheduling, retention, and cleanup. Filter the list by source type and sort it by title or creation date.
 
 ### Media Library
-Browse all videos with thumbnails. Filter by source or status, search titles by text, and sort by download time, title, or duration. Download individual items or use **Download All** for batch operations. Pin important videos to protect them from auto-cleanup.
+Browse all videos with thumbnails. Filter by source or status, search titles by text, and sort by download or upload time, title, or duration. Download individual items or use **Download All** for batch operations. Pin important videos to protect them from auto-cleanup.
 
 ### Tasks
 Monitor index and download operations. Start, stop, retry, or remove tasks. Bulk actions: stop all running, retry all failed, clear completed. Sort by creation time, last change or title. While the queue waits for the download interval, the title counts down to the next task. When YouTube refuses the session as a bot, the queue pauses and the task is tried again after the session cools down instead of failing right away; account cookies that the browser rotated are reported as such, and the download is tried once more as a guest — only a video that really needs the account waits for a new export, while the queue goes on with the other tasks.
