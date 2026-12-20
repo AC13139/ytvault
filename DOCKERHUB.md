@@ -67,10 +67,10 @@ docker compose up -d
 
 ```bash
 # Specific version
-docker pull ac13139/ytvault:1.5.2
+docker pull ac13139/ytvault:1.5.3
 
 # In docker-compose.yml
-image: ac13139/ytvault:1.5.2
+image: ac13139/ytvault:1.5.3
 ```
 
 ## Environment Variables
