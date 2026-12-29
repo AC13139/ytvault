@@ -25,6 +25,13 @@ Report privately via GitHub's private vulnerability reporting:
 Private vulnerability reporting is enabled for this repository, so the form
 above is always available.
 
+**Do not include sensitive values in the report.** Redact real IP addresses,
+LAN hostnames, absolute local paths, cookies, API tokens, media filenames and
+video IDs. Use the symbolic tokens from `.claude/env-map.example.md`
+(`${PRIMARY_HOST}`, `${NAS_IP}`, `${DEFAULT_GATEWAY}`, `${DATA_ROOT}`) and
+repo-relative paths; the same rule applies to public issues, pull requests and
+wiki pages.
+
 Please include:
 
 - Type of issue (e.g. path traversal, command injection, SSRF, XSS, auth bypass)

@@ -1,0 +1,58 @@
+# gitleaks configuration — YtVault
+#
+# The upstream default rules cover credentials, keys and tokens. The rules
+# below add the environment-specific classes that matter for this repository
+# once it is public: private LAN addresses and absolute local user paths.
+#
+# Run locally:  gitleaks detect --source . --config .gitleaks.toml
+# In CI:        the "secret-scan" job in .github/workflows/security.yml
+
+title = "ytvault gitleaks configuration"
+
+[extend]
+useDefault = true
+
+# ---------------------------------------------------------------------------
+# Private network addresses
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "ytvault-private-ipv4"
+description = "RFC 1918 private IPv4 address"
+regex = '''(?<![0-9.])(?:10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})(?![0-9.])'''
+
+[[rules]]
+id = "ytvault-link-local-ipv4"
+description = "IPv4 link-local address"
+regex = '''(?<![0-9.])169\.254\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9.])'''
+
+[[rules]]
+id = "ytvault-local-user-path"
+description = "Absolute local user path"
+regex = '''(?:/(?:home|Users|root)/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)'''
+
+# ---------------------------------------------------------------------------
+# Allowlist
+#
+# `paths`   — networking source files and their tests, which legitimately
+#             contain IANA reserved ranges as block lists and fixtures.
+# `stopwords` — the shipped product default gateway placeholder.
+# ---------------------------------------------------------------------------
+
+[allowlist]
+description = "Allowlist for YtVault"
+paths = [
+  '''internal/netguard/netguard\.go''',
+  '''internal/netguard/netguard_test\.go''',
+  '''internal/api/ssrf_test\.go''',
+  '''internal/yt/validate_test\.go''',
+  '''^\.claude/hooks/''',
+  '''^\.claude/patterns/local\.toml''',
+  '''^\.claude/env-map\.local''',
+]
+# The gateway placeholder that ships as the product default. The pattern is
+# anchored on both sides, so neighbouring addresses in the same range are
+# still reported.
+regexes = [
+  '''(^|[^0-9.])192\.168\.1\.1([^0-9.]|$)''',
+]

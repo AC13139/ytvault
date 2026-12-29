@@ -1,0 +1,174 @@
+# Outbound sanitization patterns — generic rules only.
+#
+# This file is TRACKED in a public repository, so it must not contain any real
+# internal domain, hostname, address, path or username. Everything
+# environment-specific lives in the git-ignored files:
+#
+#   .claude/patterns/local.toml      -> extra banned_domains / banned_values
+#   .claude/env-map.local.md         -> TOKEN = value map (values are banned too)
+#
+# Consumers:
+#   .claude/hooks/gh_sanitize_guard.py   (PreToolUse gate + --scan-path mode)
+#   .github/workflows/security.yml        (tracked-file scan job)
+
+schema_version = 1
+
+# ---------------------------------------------------------------------------
+# Rules
+#
+# `regex`   – Python `re` pattern, applied to the payload text.
+# `except`  – literal strings that are explicitly allowed for this rule.
+# `severity`– informational only today; every rule blocks.
+# ---------------------------------------------------------------------------
+
+[[rule]]
+id = "private-ipv4"
+description = "RFC 1918 private IPv4 address"
+severity = "block"
+regex = '(?<![0-9.])(?:10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})(?![0-9.])'
+
+[[rule]]
+id = "link-local-ipv4"
+description = "IPv4 link-local address"
+severity = "block"
+regex = '(?<![0-9.])169\.254\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9.])'
+
+[[rule]]
+id = "cgnat-ipv4"
+description = "IPv4 carrier-grade NAT range"
+severity = "block"
+regex = '(?<![0-9.])100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9.])'
+
+[[rule]]
+id = "ipv6-ula"
+description = "IPv6 unique local address"
+severity = "block"
+regex = '(?<![0-9A-Fa-f:])[fF][cCdD][0-9A-Fa-f]{2}:[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){0,7}'
+
+[[rule]]
+id = "ipv6-link-local"
+description = "IPv6 link-local address"
+severity = "block"
+regex = '(?<![0-9A-Fa-f:])[fF][eE]80:(?::[0-9A-Fa-f]{1,4}){1,7}'
+
+[[rule]]
+id = "local-user-path"
+description = "Absolute local user path"
+severity = "block"
+regex = '(?:/(?:home|Users|root)/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)'
+
+[[rule]]
+id = "personal-email"
+description = "Email address"
+severity = "block"
+regex = '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+
+[[rule]]
+id = "api-token"
+description = "API token / access key"
+severity = "block"
+regex = '(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|dockerhub_pat_[A-Za-z0-9_-]{20,})'
+
+[[rule]]
+id = "private-key"
+description = "PEM private key block"
+severity = "block"
+regex = '-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----'
+
+[[rule]]
+id = "jwt"
+description = "JSON Web Token"
+severity = "block"
+regex = 'eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
+
+[[rule]]
+id = "cookie-value"
+description = "Session cookie value"
+severity = "block"
+regex = '(?:sessdata|__Secure-3PSID|__Secure-3PSIDCC|__Secure-1PSID|HSID|SSID|sid_tt|visitor_id1|LOGIN_INFO)=[A-Za-z0-9_%.\-]{8,}'
+
+[[rule]]
+id = "mac-address"
+description = "MAC address"
+severity = "block"
+regex = '(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])'
+
+[[rule]]
+id = "internal-tld"
+description = "Internal-only domain suffix"
+severity = "block"
+# `storage.local` is the Chrome extension storage namespace, and
+# `ytvault.local` is the published cookie-sync extension id — neither is a
+# host on the operator's LAN.
+except = ["storage.local", "ytvault.local"]
+# The trailing negative lookahead keeps file names such as
+# "env-map.local.md" from being read as a host name, while the leading
+# lookbehind still allows multi-label internal names.
+regex = '(?<![A-Za-z0-9-])[A-Za-z0-9][A-Za-z0-9-]{0,62}\.(?:local|lan|internal|localdomain|home\.arpa)(?![A-Za-z0-9-])(?!\.[A-Za-z0-9])'
+
+# ---------------------------------------------------------------------------
+# Allowlist
+# ---------------------------------------------------------------------------
+
+[allow]
+# Exact literals that are never a finding. The matched fragment must equal
+# the literal exactly, so an allowlisted address never white-lists a
+# neighbouring one in the same range.
+literals = [
+  "localhost",
+  "127.0.0.1",
+  "0.0.0.0",
+  "::1",
+  "172.17.0.1",
+  "192.168.1.1",
+  "example.com",
+  "example.org",
+  "example.net",
+  "github.com",
+  "docker.io",
+  "ghcr.io",
+  "youtube.com",
+]
+
+# Domains allowed in the domain part of an email address.
+domains = [
+  "example.com",
+  "example.org",
+  "example.net",
+  "users.noreply.github.com",
+  "github.com",
+  "docker.io",
+  "ghcr.io",
+  "youtube.com",
+  "ytvault.local",
+]
+
+# Repo-relative paths that are allowed to contain otherwise-blocked addresses.
+# These are networking source files and their tests: they legitimately contain
+# IANA reserved ranges (RFC 1918, link-local, CGNAT) as block lists and as
+# fixtures. The operator's real addresses are still caught by the
+# `banned-literal` rule, which comes from the local environment map.
+address_exempt_paths = [
+  "internal/netguard/netguard.go",
+  "internal/netguard/netguard_test.go",
+  "internal/api/ssrf_test.go",
+  "internal/yt/validate_test.go",
+]
+
+# Files exempt from every rule. Only meta files that document the forbidden
+# patterns on purpose belong here.
+exempt_files = [
+  ".claude/env-map.example.md",
+  # Local-only (git-ignored) — it defines the rules and quotes them verbatim.
+  "CLAUDE.md",
+]
+
+# Patterns that make a matched value itself acceptable. They are applied to
+# the matched value only — a placeholder word next to a real value must never
+# launder that value.
+[allow_regex]
+patterns = [
+  '\$\{[A-Za-z0-9_]+\}',
+  '<[A-Za-z0-9_][A-Za-z0-9_ .\-]*>',
+  '(?i)\b(?:placeholder|redacted|sanitized|not-a-real)\b',
+]

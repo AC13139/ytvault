@@ -3,10 +3,14 @@ name: Security
 # Free-tier security scans that do not require GitHub Advanced Security.
 #   - govulncheck   : official Go vulnerability scanner (stdlib + module graph)
 #   - dependency review : blocks vulnerable / license-incompatible additions in PRs
+#   - sanitize-scan : keeps private addresses and local paths out of the tracked files
+#   - secret-scan  : gitleaks over the working tree and the history
 #
 # Results:
 #   govulncheck    -> job logs (step summary)
 #   dependency rev -> inline PR annotations
+#   sanitize-scan  -> inline PR annotations (paths of the findings)
+#   secret-scan    -> inline PR annotations
 
 on:
   push:
@@ -85,3 +89,79 @@ jobs:
         with:
           fail-on-severity: moderate
           comment-summary-in-pr: on-failure
+
+  sanitize-scan:
+    name: Sanitize Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Same rules as the local PreToolUse gate
+    # (.claude/hooks/gh_sanitize_guard.py), applied to the tracked files.
+    # The git-ignored local environment map is not present in CI, so this job
+    # catches the *class* of leak; the local gate additionally blocks the
+    # machine's real values.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Scan tracked files for private values
+        shell: bash
+        run: |
+          # The scanner AND its rules come from the base branch, so a pull
+          # request cannot weaken the rules it is checked against. When the
+          # base branch has no scanner yet there is no trusted rule set to
+          # check against, so the job skips instead of trusting the pull
+          # request's own copy.
+          base="${{ github.base_ref || github.event.repository.default_branch }}"
+          git fetch --no-tags --depth=1 origin "+refs/heads/$base:refs/remotes/origin/$base"
+          if ! git cat-file -e "origin/$base:.claude/hooks/gh_sanitize_guard.py" 2>/dev/null; then
+            echo "The base branch ($base) has no sanitization gate yet - skipping."
+            exit 0
+          fi
+          git show "origin/$base:.claude/hooks/gh_sanitize_guard.py" > /tmp/base_guard.py
+          git show "origin/$base:.claude/patterns/outbound-patterns.toml" > /tmp/base_rules.toml
+          python3 /tmp/base_guard.py \
+            --scan-path . \
+            --project-dir . \
+            --config /tmp/base_rules.toml
+
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # gitleaks-action v2 requires a licence key for private repositories;
+    # the step is skipped while the repository is private and starts working
+    # as soon as it is made public.
+    if: ${{ !github.event.repository.private }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # gitleaks scans the history, so it needs the full clone.
+          fetch-depth: 0
+
+      - name: Use the base branch gitleaks rules
+        id: base-rules
+        shell: bash
+        run: |
+          base="${{ github.base_ref || github.event.repository.default_branch }}"
+          git fetch --no-tags origin "+refs/heads/$base:refs/remotes/origin/$base" || true
+          if git cat-file -e "origin/$base:.gitleaks.toml" 2>/dev/null; then
+            git show "origin/$base:.gitleaks.toml" > base.gitleaks.toml
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            # The base branch has no rules yet: fall back to the built-in
+            # gitleaks rules rather than trusting this pull request's copy.
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run gitleaks (base branch rules)
+        if: steps.base-rules.outputs.found == 'true'
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITLEAKS_CONFIG: base.gitleaks.toml
+
+      - name: Run gitleaks (built-in rules)
+        if: steps.base-rules.outputs.found != 'true'
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
