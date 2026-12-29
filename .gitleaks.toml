@@ -14,17 +14,21 @@ useDefault = true
 
 # ---------------------------------------------------------------------------
 # Private network addresses
+#
+# The patterns are RE2, not PCRE: gitleaks compiles them with go-re2, which
+# does not support look-around assertions such as (?<!...) or (?!...). Word
+# boundaries are used instead.
 # ---------------------------------------------------------------------------
 
 [[rules]]
 id = "ytvault-private-ipv4"
 description = "RFC 1918 private IPv4 address"
-regex = '''(?<![0-9.])(?:10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})(?![0-9.])'''
+regex = '''\b(?:10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})\b'''
 
 [[rules]]
 id = "ytvault-link-local-ipv4"
 description = "IPv4 link-local address"
-regex = '''(?<![0-9.])169\.254\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9.])'''
+regex = '''\b169\.254\.[0-9]{1,3}\.[0-9]{1,3}\b'''
 
 [[rules]]
 id = "ytvault-local-user-path"
@@ -49,10 +53,16 @@ paths = [
   '''^\.claude/hooks/''',
   '''^\.claude/patterns/local\.toml''',
   '''^\.claude/env-map\.local''',
+  # Documents the forbidden patterns on purpose.
+  '''^\.claude/env-map\.example\.md$''',
+  # The Chromium extension "key" is a public RSA key that pins the extension
+  # id, not a credential.
+  '''^cookie-sync/extension/manifest\.chromium\.json$''',
 ]
-# The gateway placeholder that ships as the product default. The pattern is
-# anchored on both sides, so neighbouring addresses in the same range are
-# still reported.
+# The gateway placeholder that ships as the product default, and the Docker
+# bridge address. The patterns are anchored on both sides, so neighbouring
+# addresses in the same range are still reported.
 regexes = [
   '''(^|[^0-9.])192\.168\.1\.1([^0-9.]|$)''',
+  '''(^|[^0-9.])172\.17\.0\.1([^0-9.]|$)''',
 ]
