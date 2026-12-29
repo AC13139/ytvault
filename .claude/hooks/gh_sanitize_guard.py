@@ -602,26 +602,53 @@ def _substitution_sources(command: str) -> list[str]:
 
 
 def _pipe_sources(command: str) -> list[str]:
-    """Find files whose content is piped into the command."""
+    """Files whose content is piped into the command.
+
+    Only the command immediately before each pipe counts. Splitting the whole
+    shell string on "|" would glue later commands into one segment and pick up
+    unrelated paths such as /dev/null.
+    """
+    tokens = tokenize(command)
     sources: list[str] = []
-    segments = command.split("|")
-    for segment in segments[:-1]:
-        seg_tokens = tokenize(segment)
-        if not seg_tokens:
-            continue
-        head = seg_tokens[0]
-        if head not in ("cat", "tee", "head", "tail", "sed", "awk", "less", "more", "sort", "grep"):
-            continue
-        for token in reversed(seg_tokens[1:]):
-            if token.startswith("-"):
+    separators = {"|", ";", "&", "&&", "||"}
+
+    for i, token in enumerate(tokens):
+        if token == "|":
+            start = 0
+            for j in range(i - 1, -1, -1):
+                if tokens[j] in separators:
+                    start = j + 1
+                    break
+            segment = tokens[start:i]
+            if not segment:
                 continue
-            if _looks_like_path(token):
-                sources.append(token)
-                break
-    for match in re.finditer(r"<\s*(\S+)", command):
-        candidate = match.group(1)
-        if _looks_like_path(candidate):
-            sources.append(candidate)
+            head = str(segment[0])
+            if head not in (
+                "cat",
+                "tee",
+                "head",
+                "tail",
+                "sed",
+                "awk",
+                "less",
+                "more",
+                "sort",
+                "grep",
+            ):
+                continue
+            for candidate in reversed(segment[1:]):
+                if candidate.startswith("-"):
+                    continue
+                if _looks_like_path(candidate):
+                    sources.append(str(candidate))
+                    break
+
+        # `cmd < file` feeds a file into the command.
+        if token == "<" and i + 1 < len(tokens):
+            candidate = str(tokens[i + 1])
+            if _looks_like_path(candidate):
+                sources.append(candidate)
+
     return sources
 
 
@@ -1259,8 +1286,11 @@ def run_hook() -> int:
         sys.stderr.write(
             "BLOCKED: a file in the GitHub payload could not be read, so its\n"
             "content cannot be verified before it leaves the machine.\n"
-            "Remediation: pass the body inline, or point --body-file at a\n"
-            "readable regular file.\n"
+            "Remediation: write the body to a file in one step, then create\n"
+            "the issue or pull request in a second step with\n"
+            "  gh <group> create --body-file <path>\n"
+            "A file that is created by the very same command cannot be read\n"
+            "yet, so the gate cannot check it.\n"
         )
         return 2
 
