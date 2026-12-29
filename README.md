@@ -584,6 +584,27 @@ Your `cookies.txt` is a **logged-in YouTube session** — treat it as a password
 Full details, the security model, and the reporting process are in
 **[SECURITY.md](SECURITY.md)**.
 
+### Reporting without leaking your network
+
+This repository is public, so every issue, pull request and comment is public.
+Please do not paste real infrastructure details into them.
+
+- Use the **symbolic tokens** instead of the values behind them:
+  `${PRIMARY_HOST}`, `${NAS_IP}`, `${DEFAULT_GATEWAY}`, `${DATA_ROOT}`,
+  `${MONITOR_HOME}`.
+- Use **repo-relative paths** (`cookie-sync/docs/NAS-YTVAULT.md`), never
+  absolute local paths.
+- Documentation examples use the RFC 5737 ranges `192.0.2.0/24`,
+  `198.51.100.0/24` and `203.0.113.0/24`.
+- Never include API tokens, cookies, MAC addresses, media filenames or video
+  IDs.
+- Scrub stack traces before pasting them — keep the error class and the
+  repo-relative symbol that failed.
+
+A `PreToolUse` hook (`.claude/hooks/gh_sanitize_guard.py`) blocks GitHub
+writes that contain any of the above, and CI runs the same rules over the
+tracked files.
+
 ### Automated security checks
 
 Every push and pull request runs:

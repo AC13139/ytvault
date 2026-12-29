@@ -134,6 +134,8 @@ jobs:
     if: ${{ !github.event.repository.private }}
     permissions:
       contents: read
+      # gitleaks-action posts a summary comment on the pull request.
+      pull-requests: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -160,8 +162,15 @@ jobs:
         if: steps.base-rules.outputs.found == 'true'
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_CONFIG: base.gitleaks.toml
+          # The report artifact contains the matched secrets in plain text;
+          # never publish it from a public repository.
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
 
       - name: Run gitleaks (built-in rules)
         if: steps.base-rules.outputs.found != 'true'
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
