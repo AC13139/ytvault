@@ -29,8 +29,23 @@ cookies.txt
 docker-compose.override.yml
 
 # AI assistant configs (Claude, Codex, Cursor, Aider, Copilot)
+#
+# This repository is public. Only the outbound sanitization gate is tracked
+# (so it protects every clone and fork). Everything that can carry local
+# topology, real addresses, or internal escalation rules stays ignored.
+#
+# NOTE: `.claude/*` (not `.claude/`) — git cannot re-include a file whose
+# parent directory is excluded, so the directory rule has to stay granular.
 CLAUDE.md
-.claude/
+.claude/*
+!.claude/settings.json
+!.claude/hooks/
+!.claude/patterns/
+!.claude/env-map.example.md
+.claude/env-map.local.md
+.claude/patterns/local.toml
+.claude/settings.local.json
+.claude/scripts/
 .codex/
 .codex-config.json
 .cursorrules

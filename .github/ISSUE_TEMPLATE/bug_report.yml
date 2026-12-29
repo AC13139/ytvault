@@ -1,0 +1,70 @@
+name: Bug report
+description: Something in YtVault does not behave as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste real IPs, hostnames, local paths, cookies, tokens,
+        media filenames or video IDs into this form.** Use the symbolic
+        tokens from `.claude/env-map.example.md` — for example
+        `${PRIMARY_HOST}`, `${NAS_IP}`, `${DEFAULT_GATEWAY}`, `${DATA_ROOT}` —
+        and repo-relative paths such as `cookie-sync/docs/NAS-YTVAULT.md`.
+        Documentation examples use the RFC 5737 ranges
+        `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`.
+
+  - type: input
+    id: version
+    attributes:
+      label: YtVault version
+      description: Output of `GET /api/v1/version`, or the image tag.
+      placeholder: v1.5.3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Downloads / yt-dlp
+        - Cookies (cookie-sync)
+        - Media library
+        - Settings / configuration
+        - Docker / deployment
+        - Web UI
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: |
+        Repo-relative commands only. Do not include absolute local paths.
+      placeholder: |
+        1. docker compose -f docker-compose.prod.yml up -d
+        2. Open the Tasks page and start a download
+        3. The task fails with <error class>
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Scrubbed logs. Remove addresses, hostnames, absolute paths, cookies
+        and identifiers — keep the error class and the failing symbol.
+      render: shell
+    validations:
+      required: false

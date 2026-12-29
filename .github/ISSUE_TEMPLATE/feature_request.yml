@@ -1,0 +1,51 @@
+name: Feature request
+description: Suggest an improvement to YtVault.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste real IPs, hostnames, local paths, cookies, tokens,
+        media filenames or video IDs into this form.** Use the symbolic
+        tokens from `.claude/env-map.example.md` — for example
+        `${PRIMARY_HOST}`, `${NAS_IP}`, `${DEFAULT_GATEWAY}`, `${DATA_ROOT}` —
+        and repo-relative paths.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do that is awkward or impossible today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should change, from the user's point of view?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Downloads / yt-dlp
+        - Cookies (cookie-sync)
+        - Media library
+        - Settings / configuration
+        - Docker / deployment
+        - Web UI
+        - Developer experience
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
